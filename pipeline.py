@@ -34,8 +34,11 @@ from sklearn.tree import DecisionTreeClassifier
 from xgboost import XGBClassifier, XGBRegressor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+_DATA_FILE = "asia_air_pollution_cleaned.xlsx"
+_REPO_DATA = os.path.join(HERE, "data", _DATA_FILE)  # shipped with the repo (used when deployed)
 DATA_PATH = os.environ.get(
-    "AEROPREDICT_DATA", os.path.join(HERE, "..", "asia_air_pollution_cleaned.xlsx")
+    "AEROPREDICT_DATA",
+    _REPO_DATA if os.path.exists(_REPO_DATA) else os.path.join(HERE, "..", _DATA_FILE),
 )
 CACHE_DIR = os.path.join(HERE, ".cache")
 ARTIFACT_VERSION = "v3.0.0"

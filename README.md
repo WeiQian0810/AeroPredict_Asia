@@ -1,7 +1,7 @@
 # AeroPredict Asia — 1-Day Ahead AQI Predictive Intelligence
 
 A Streamlit data product that forecasts **tomorrow's AQI class (1–5)** for 150 Asian cities,
-built on `../asia_air_pollution_cleaned.xlsx` (24 Apr – 30 Oct 2026, ~1 reading per city per day).
+built on `data/asia_air_pollution_cleaned.xlsx` (24 Apr – 30 Oct 2026, ~1 reading per city per day).
 
 ## Run
 
