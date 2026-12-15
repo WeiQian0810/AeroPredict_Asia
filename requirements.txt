@@ -1,11 +1,12 @@
-streamlit>=1.40
-streamlit-folium>=0.22
-folium>=0.17
-plotly>=5.20
-pandas>=2.0
-numpy
-scikit-learn>=1.3
-xgboost>=2.0
+streamlit==1.68.0
+streamlit-folium==0.28.1
+folium==1.0.0
+plotly==7.2.0
+# pinned to the tested versions; the model libraries must match the shipped .cache/ models
+pandas==2.2.3
+numpy==2.3.1
+scikit-learn==1.6.1
+xgboost==3.0.2
+joblib==1.4.2
 openpyxl
-joblib
 matplotlib

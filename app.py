@@ -165,6 +165,30 @@ def plotly_base(fig: go.Figure, h=320) -> go.Figure:
 PLOTLY_CFG = {"displayModeBar": False}
 
 
+def legend_html():
+    return '<div class="legend">' + "".join(
+        f'<span><span class="dot" style="background:{META[c]["color"]}"></span>&nbsp;'
+        f'Scale {c} ({META[c]["label"]})</span>' for c in P.CLASSES) + "</div>"
+
+
+def add_basemap(m: folium.Map, basemap: str):
+    if basemap == "Satellite Hybrid":
+        folium.TileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+                         attr="Esri World Imagery", name="Satellite").add_to(m)
+        folium.TileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
+                         attr="Esri", name="Labels", overlay=True, opacity=.8).add_to(m)
+    elif basemap == "Dark Canvas":
+        esri = "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/"
+        folium.TileLayer(esri + "World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+                         attr="Esri, HERE, Garmin, © OpenStreetMap contributors", name="Dark Canvas",
+                         max_zoom=16).add_to(m)
+        folium.TileLayer(esri + "World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}",
+                         attr="Esri", name="Dark labels", overlay=True, max_zoom=16).add_to(m)
+    else:
+        folium.TileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}",
+                         attr="Esri World Topo", name="Terrain").add_to(m)
+
+
 # ============================================================================ data / models
 @st.cache_resource(show_spinner="Training forecasting models on first launch (≈1 min, cached afterwards)…")
 def get_artifacts():
@@ -182,16 +206,352 @@ CITY_INFO = (FR.groupby("city_name")
 MODEL_NAMES = list(art.models.keys())
 PROD_MODEL = MODEL_NAMES[0]
 
+# ============================================================================ nowcast (unmonitored areas)
+NOWCAST_PAGE = "Nowcast · Unmonitored Areas"
+BAND_OPACITY = {"< 100 km": .62, "100–200 km": .52, "200–400 km": .40, "> 400 km": .30}
+
+
+@st.cache_resource(show_spinner="Training nowcast models on first launch (≈30 s, cached afterwards)…")
+def get_nowcast(_art):
+    return P.load_nowcast(_art)
+
+
+def footer():
+    html(f'''<div class="sec-sub" style="margin-top:1.5rem;text-align:center">
+    AeroPredict Asia {P.ARTIFACT_VERSION} · WQD7003 Data Analytics · source: asia_air_pollution_cleaned.xlsx
+    ({art.meta["first_date"]:%d %b} – {art.meta["last_date"]:%d %b %Y}) · AQI scale 1–5 (OpenWeather) · forecasts and
+    nowcasts are model estimates, not official advisories</div>''')
+
+
+def nc_band_accuracy(nc, band: str) -> float:
+    row = nc.by_distance.set_index("band")
+    return float(row.loc[band, "Nowcast"]) if band in row.index else float("nan")
+
+
+def nc_map(grid, step, region_mon, offline, point, alert, key, height=600):
+    m = folium.Map(location=[region_mon["geo_lat"].mean(), region_mon["geo_lon"].mean()],
+                   zoom_start=5, tiles=None, control_scale=True, prefer_canvas=True)
+    add_basemap(m, "Dark Canvas")
+    h = step / 2
+    feats = []
+    for r in grid.itertuples():
+        c = int(r.pred)
+        feats.append({"type": "Feature", "geometry": {"type": "Polygon", "coordinates": [[
+            [r.geo_lon - h, r.geo_lat - h], [r.geo_lon + h, r.geo_lat - h], [r.geo_lon + h, r.geo_lat + h],
+            [r.geo_lon - h, r.geo_lat + h], [r.geo_lon - h, r.geo_lat - h]]]},
+            "properties": {"fill": META[c]["color"], "op": BAND_OPACITY.get(r.band, .2),
+                           "alert": bool(r.p_high >= alert),
+                           "est": f"Scale {c} · {META[c]['label']}", "phigh": f"{r.p_high:.0%}",
+                           "conf": f"{r.confidence:.0%}", "near": f"{r.nearest_city} · {r.nb_near_km:.0f} km",
+                           "rel": r.band}})
+    folium.GeoJson(
+        {"type": "FeatureCollection", "features": feats}, name="Nowcast surface",
+        style_function=lambda f: {"fillColor": f["properties"]["fill"], "fillOpacity": f["properties"]["op"],
+                                  "color": "#fb7185" if f["properties"]["alert"] else f["properties"]["fill"],
+                                  "weight": 1.2 if f["properties"]["alert"] else 0, "opacity": .9},
+        tooltip=folium.GeoJsonTooltip(
+            fields=["est", "phigh", "conf", "near", "rel"],
+            aliases=["Estimated now", "P(≥ Poor)", "Confidence", "Nearest monitor", "Reliability band"]),
+    ).add_to(m)
+    for _, r in region_mon.iterrows():
+        c = int(r["target_aqi_class"])
+        folium.CircleMarker([r["geo_lat"], r["geo_lon"]], radius=5, color="#ffffff", weight=1.5, fill=True,
+                            fill_color=META[c]["color"], fill_opacity=1,
+                            tooltip=f"<b>{r['city_name']}</b> (monitor)<br>Observed: Scale {c} "
+                                    f"({META[c]['label']}) · PM2.5 {r['pm2_5']:.1f} µg/m³").add_to(m)
+    for _, r in offline.iterrows():
+        c, a = int(r["pred"]), int(r["target_aqi_class"])
+        folium.CircleMarker([r["geo_lat"], r["geo_lon"]], radius=9, color="#facc15", weight=2.5,
+                            dash_array="4 3", fill=True, fill_color=META[c]["color"], fill_opacity=.9,
+                            tooltip=f"<b>{r['city_name']}</b> — monitor treated as OFFLINE<br>"
+                                    f"Estimated: Scale {c} ({META[c]['label']}) · P(≥Poor) {r['p_high']:.0%}"
+                                    f"<br>Actually observed: Scale {a}").add_to(m)
+    folium.Marker(point, tooltip="Selected location", icon=folium.DivIcon(
+        icon_size=(26, 26), icon_anchor=(13, 13),
+        html='<div style="width:22px;height:22px;border-radius:50%;border:3px solid #38bdf8;'
+             'background:rgba(56,189,248,.25);box-shadow:0 0 0 3px rgba(4,18,31,.7)"></div>')).add_to(m)
+    m.fit_bounds([[region_mon["geo_lat"].min() - 1.5, region_mon["geo_lon"].min() - 1.5],
+                  [region_mon["geo_lat"].max() + 1.5, region_mon["geo_lon"].max() + 1.5]])
+    Fullscreen(position="topright").add_to(m)
+    MousePosition(position="topleft", separator=" · ", num_digits=2, prefix="", empty_string="").add_to(m)
+    return st_folium(m, height=height, use_container_width=True, returned_objects=["last_clicked"], key=key)
+
+
+def render_nowcast(region, pool, date, offline_names, radius, alert):
+    nc = get_nowcast(art)
+    date = pd.Timestamp(date)
+    mon = P.monitors_on(FR, date, exclude=offline_names)
+    region_mon = mon[mon["city_name"].isin(pool.index)]
+    if region_mon.empty:
+        st.warning("No monitors are reporting in this region on this date (or all are set offline).")
+        return
+    grid, step = P.nowcast_grid(nc, mon, region_mon, date, radius)
+    offline = P.simulate_outage(nc, FR, date, list(offline_names))
+    board = nc.board.set_index("Model")
+    ncm, nearm = board.iloc[0], board.loc["Nearest monitor's AQI"]
+
+    # ---------------------------------------------- header
+    html('''<div class="topbar"><div class="logo">🌏</div><div class="name">AeroPredict Asia</div>
+    <span class="chip">ST.NOWCAST</span></div>''')
+    html(f'''<div class="card hero">
+    <h1>📡 Same-Day AQI Nowcast: Coverage Where Monitors Are Absent</h1>
+    <span class="chip ok">● VALIDATED ON HELD-OUT CITIES</span>&nbsp; <span class="chip">SNAPSHOT {date:%d %b %Y}</span>
+    {f'&nbsp; <span class="chip warn">{len(offline_names)} MONITOR(S) SIMULATED OFFLINE</span>' if offline_names else ''}
+    <div class="meta">Estimates the <b>current</b> AQI class from <b>weather</b>, <b>location &amp; season</b> and
+    <b>same-day readings from nearby monitors</b> — never from the place's own sensor · Region: <b>{region}</b>
+    &nbsp;•&nbsp; <span class="g">{len(region_mon)} reporting monitors → {len(grid):,} estimated grid cells</span></div>
+    </div>''')
+    st.write("")
+
+    # ---------------------------------------------- KPIs
+    cell_km2 = (111.32 * step) ** 2 * np.cos(np.radians(grid["geo_lat"]))
+    area = float(cell_km2.sum())
+    gap_share = float(cell_km2[grid["nb_near_km"] > 50].sum() / area) if area else 0.0
+    alert_area = float(cell_km2[grid["p_high"] >= alert].sum() / area) if area else 0.0
+    rec = nc.alerts.dropna(subset=["threshold"]).set_index("threshold")
+    at = rec.iloc[(rec.index - alert).to_series().abs().argsort().iloc[0]]
+    k1, k2, k3, k4 = st.columns(4)
+    with k1:
+        html(f'''<div class="card kpi"><div><div class="lbl"><span>COVERAGE EXTENDED</span><span>▦</span></div>
+        <div class="big">{area / 1e6:.2f}M km²</div>
+        <div class="sub">{len(grid):,} cells of {step:.2f}° within {radius:.0f} km of a monitor</div></div>
+        <div class="foot"><span><span class="down">{gap_share:.0%}</span> of it has no monitor within 50 km</span></div></div>''')
+    with k2:
+        html(f'''<div class="card kpi"><div><div class="lbl"><span>AREA UNDER HEALTH ALERT</span>
+        <span>{"⚠️" if alert_area > 0 else "◎"}</span></div>
+        <div class="big">{alert_area:.0%}</div>
+        <div class="sub">of covered area has P(≥ Poor) ≥ {alert:.0%}</div></div>
+        <div class="foot"><span>catches {at["recall"]:.0%} of Poor+ days · {at["precision"]:.0%} precise</span></div></div>''')
+    with k3:
+        html(f'''<div class="card kpi"><div><div class="lbl"><span>HELD-OUT CITY ACCURACY</span><span>✓</span></div>
+        <div class="big">{ncm["Accuracy"]:.1%}</div>
+        <div class="sub">exact class on cities never seen in training ({P.NC_FOLDS}-fold, grouped by city)</div></div>
+        <div class="foot"><span>{delta_html((ncm["Accuracy"] - nearm["Accuracy"]) * 100, " pts", good_down=False, fmt="{:+.1f}")}
+        vs copying nearest monitor</span><span>±1 class {ncm["Within ±1 class"]:.0%}</span></div></div>''')
+    with k4:
+        if offline.empty:
+            html('''<div class="card kpi"><div><div class="lbl"><span>MONITOR OUTAGE TEST</span><span>⏻</span></div>
+            <div class="mid">No monitors offline</div>
+            <div class="sub">Pick stations under <b>Simulate monitor outage</b> in the sidebar to hide them and
+            check the nowcast against what they actually measured.</div></div><div class="foot"></div></div>''')
+        else:
+            hits = int((offline["pred"] == offline["target_aqi_class"]).sum())
+            near1 = float((abs(offline["pred"] - offline["target_aqi_class"]) <= 1).mean())
+            html(f'''<div class="card kpi"><div><div class="lbl"><span>MONITOR OUTAGE TEST</span><span>⏻</span></div>
+            <div class="big">{hits}/{len(offline)}</div>
+            <div class="sub">offline stations estimated in the exact class</div></div>
+            <div class="foot"><span>within ±1 class: {near1:.0%}</span></div></div>''')
+    st.write("")
+
+    # ---------------------------------------------- selected point (default: riskiest cell away from monitors)
+    ctx = (region, str(date.date()))
+    if st.session_state.get("nc_ctx") != ctx or "nc_lat" not in st.session_state:
+        far = grid[grid["nb_near_km"] >= 50]
+        best = (far if not far.empty else grid).sort_values("p_high", ascending=False).iloc[0]
+        st.session_state.nc_lat, st.session_state.nc_lon = round(float(best.geo_lat), 3), round(float(best.geo_lon), 3)
+        st.session_state.nc_ctx = ctx
+
+    left, right = st.columns([1.45, 1], gap="medium")
+    with left:
+        with st.container(border=True):
+            html(f'''<div class="sec-title">🛰 Nowcast Surface <span class="chip info">click map to inspect a location</span></div>
+            <div class="sec-sub">Cell colour = estimated class now · fainter = farther from a monitor (less reliable) ·
+            red outline = health alert · dots = reporting monitors · dashed yellow = simulated offline</div>''')
+            out = nc_map(grid, step, region_mon, offline, (st.session_state.nc_lat, st.session_state.nc_lon),
+                         alert, key=f"ncmap::{region}::{date:%Y%m%d}::{len(offline_names)}")
+            html(legend_html())
+            clicked = (out or {}).get("last_clicked")
+            if clicked:
+                pt = (round(clicked["lat"], 3), round((clicked["lng"] + 180) % 360 - 180, 3))
+                if pt != st.session_state.get("nc_last_click"):
+                    st.session_state.nc_last_click = pt
+                    st.session_state.nc_lat, st.session_state.nc_lon = pt
+                    st.rerun()
+
+    with right:
+        with st.container(border=True):
+            html('<div class="sec-title">📍 Location Estimate &amp; Advisory</div>'
+                 '<div class="sec-sub">Click the map or type coordinates · adjust weather for a what-if or a local reading</div>')
+            c1, c2 = st.columns(2)
+            lat = c1.number_input("Latitude", -60.0, 80.0, step=0.1, format="%.3f", key="nc_lat")
+            lon = c2.number_input("Longitude", -180.0, 180.0, step=0.1, format="%.3f", key="nc_lon")
+            pt = pd.DataFrame({"geo_lat": [lat], "geo_lon": [lon]})
+            base = P.nowcast_points(nc, mon, pt, date).iloc[0]
+
+            with st.expander("Weather at this location (interpolated — edit to override)"):
+                kk = f"{lat:.3f}:{lon:.3f}:{date:%Y%m%d}"
+                fields = [("temp", "Temperature (°C)", 1), ("humidity", "Humidity (%)", 0),
+                          ("wind_speed", "Wind speed (m/s)", 1), ("wind_deg", "Wind from (°)", 0),
+                          ("pressure", "Pressure (hPa)", 0), ("clouds_all", "Cloud cover (%)", 0),
+                          ("rain_1h", "Rain, last hour (mm)", 1), ("visibility", "Visibility (m)", 0)]
+                ov, wc = {}, st.columns(2)
+                for j, (f, lbl, nd) in enumerate(fields):
+                    dflt = round(float(base[f]), nd)
+                    v = wc[j % 2].number_input(lbl, value=dflt, step=10.0 ** -nd if nd else 1.0,
+                                               format=f"%.{nd}f", key=f"ncw:{f}:{kk}")
+                    if round(v, nd) != dflt:
+                        ov[f] = v
+                wm_opts = P.WEATHER_MAIN
+                wm_base = base["weather_main"] if base["weather_main"] in wm_opts else "Clouds"
+                wm = st.selectbox("Condition", wm_opts, index=wm_opts.index(wm_base), key=f"ncw:wm:{kk}")
+                if wm != wm_base:
+                    ov["weather_main"] = wm
+                if ov:
+                    ov["has_rain"] = int(ov.get("rain_1h", base["rain_1h"]) > 0)
+            est = P.nowcast_points(nc, mon, pt, date, overrides=ov).iloc[0] if ov else base
+
+            c = int(est["pred"])
+            band = est["band"]
+            band_acc = nc_band_accuracy(nc, band)
+            is_alert = est["p_high"] >= alert
+            adv_cls = max(c, 4) if is_alert else c
+            html(f'''<div class="card" style="margin:.4rem 0 .6rem 0;height:auto">
+            <div class="kpi" style="min-height:0"><div class="lbl" style="margin-bottom:.2rem"><span>ESTIMATED AQI NOW · {lat:.2f}, {lon:.2f}</span>
+            <span class="chip {'ok' if band_acc >= .8 else 'warn' if band_acc >= .5 else ''}">{band} · {band_acc:.0%} acc.</span></div></div>
+            <div style="display:flex;align-items:center;justify-content:space-between">
+            <div class="big" style="font-size:2.1rem;font-weight:800;color:{TEXT}">Scale {c}</div>{label_pill(c)}</div>
+            <div class="sub" style="color:{MUTED};font-size:.82rem">Confidence {est["confidence"]:.0%} · P(≥ Poor) <b style="color:{TEXT}">{est["p_high"]:.0%}</b>
+            · nearest monitor {est["nearest_city"]} ({est["nb_near_km"]:.0f} km)
+            {' · <span class="chip info">custom weather</span>' if ov else ''}</div></div>''')
+            if is_alert:
+                html(f'''<div style="background:linear-gradient(90deg,rgba(225,29,72,.28),rgba(225,29,72,.08));
+                border:1px solid #9f1239;border-radius:10px;padding:.6rem .8rem;margin-bottom:.6rem;color:{TEXT};font-size:.85rem">
+                ⚠️ <b>Precautionary health alert</b> — P(≥ Poor) {est["p_high"]:.0%} ≥ trigger {alert:.0%}.
+                Advice below follows the <b>Poor</b> level or worse.</div>''')
+
+            fig = go.Figure()
+            for cc in P.CLASSES:
+                fig.add_bar(y=[""], x=[est[f"p{cc}"]], orientation="h", name=f"{cc} · {META[cc]['label']}",
+                            marker_color=META[cc]["color"], marker_line=dict(color=CARD, width=2),
+                            hovertemplate=f"Scale {cc} ({META[cc]['label']}): " + "%{x:.1%}<extra></extra>")
+            fig.update_layout(barmode="stack", showlegend=False)
+            fig.update_xaxes(range=[0, 1], showticklabels=False, showgrid=False)
+            fig.update_yaxes(showticklabels=False)
+            st.plotly_chart(plotly_base(fig, 54), use_container_width=True, config=PLOTLY_CFG)
+
+            rows = "".join(
+                f'<div class="mx-row" style="grid-template-columns:1fr 2fr;padding:.45rem .4rem">'
+                f'<div class="h" style="font-size:.66rem">{g.upper()}</div>'
+                f'<div style="font-size:.84rem;color:{TEXT}">{a}</div></div>'
+                for g, a in P.HEALTH_ADVICE[adv_cls].items())
+            html(f'<div class="sec-sub" style="margin:.2rem 0 .1rem 0">SAME-DAY GUIDANCE · {META[adv_cls]["label"].upper()}</div>{rows}')
+
+            dk, ix = P.neighbour_query([lat], [lon], mon, k=3)
+            ev = " ".join(f'<span class="chip">{mon.iloc[i]["city_name"]} {d:.0f} km</span> {pill(mon.iloc[i]["target_aqi_class"])}'
+                          for d, i in zip(dk[0], ix[0]))
+            html(f'<div class="sec-sub" style="margin-top:.7rem">NEAREST REPORTING MONITORS<br>{ev}</div>')
+
+    # ---------------------------------------------- outage table
+    if not offline.empty:
+        with st.container(border=True):
+            html('<div class="sec-title">⏻ Simulated Monitor Outage — estimate vs what the monitor measured</div>'
+                 '<div class="sec-sub">Each offline station is estimated by models that never trained on it, '
+                 'from its weather plus the remaining network</div>')
+            t = offline[["city_name", "country_name", "target_aqi_class", "pred", "confidence", "p_high",
+                         "nearest_city", "nb_near_km"]].rename(columns={
+                "city_name": "Station", "country_name": "Country", "target_aqi_class": "Observed",
+                "pred": "Estimated", "confidence": "Confidence", "p_high": "P(≥ Poor)",
+                "nearest_city": "Nearest remaining monitor", "nb_near_km": "Distance (km)"})
+            t.insert(4, "Result", np.where(t["Observed"] == t["Estimated"], "✓ exact",
+                                           np.where(abs(t["Observed"] - t["Estimated"]) == 1, "≈ ±1", "✗ off")))
+            st.dataframe(t.style.format({"Confidence": "{:.0%}", "P(≥ Poor)": "{:.0%}", "Distance (km)": "{:.0f}"}),
+                         use_container_width=True, hide_index=True)
+    st.write("")
+
+    # ---------------------------------------------- reliability
+    a, b = st.columns(2, gap="medium")
+    with a:
+        with st.container(border=True):
+            html('<div class="sec-title">📏 Reliability by Distance to a Monitor</div>'
+                 '<div class="sec-sub">Exact-class accuracy on held-out cities · the nowcast leans on weather as monitors get farther away</div>')
+            bd = nc.by_distance
+            fig = go.Figure()
+            for name, col in [("Nowcast", ACCENT), ("Nearest monitor", "#94a3b8"), ("Weather only", "#a78bfa")]:
+                fig.add_bar(x=bd["band"], y=bd[name], name=name, marker_color=col,
+                            marker_line=dict(color=CARD, width=1.5),
+                            customdata=bd["n"], hovertemplate=name + " · %{x}: %{y:.1%} (n=%{customdata:,})<extra></extra>")
+            fig.update_layout(barmode="group", bargap=.25)
+            fig.update_yaxes(tickformat=".0%", range=[0, 1])
+            st.plotly_chart(plotly_base(fig, 320), use_container_width=True, config=PLOTLY_CFG)
+    with b:
+        with st.container(border=True):
+            html('<div class="sec-title">🚨 Health-Alert Trigger Trade-off</div>'
+                 '<div class="sec-sub">Lower trigger = more Poor+ days caught, more false alarms · ◆ = copying the nearest monitor</div>')
+            fig = go.Figure()
+            fig.add_scatter(x=rec.index, y=rec["recall"], name="Poor+ days caught (recall)", mode="lines+markers",
+                            line=dict(color="#fb7185", width=2), hovertemplate="trigger %{x:.2f}: %{y:.1%}<extra></extra>")
+            fig.add_scatter(x=rec.index, y=rec["precision"], name="Alerts that were right (precision)",
+                            mode="lines+markers", line=dict(color=ACCENT, width=2),
+                            hovertemplate="trigger %{x:.2f}: %{y:.1%}<extra></extra>")
+            ref = nc.alerts[nc.alerts["threshold"].isna()].iloc[0]
+            for val, col in [(ref["recall"], "#fb7185"), (ref["precision"], ACCENT)]:
+                fig.add_scatter(x=[0.72], y=[val], mode="markers", marker=dict(symbol="diamond", size=10, color=col),
+                                showlegend=False, hovertemplate="nearest monitor: %{y:.1%}<extra></extra>")
+            fig.add_vline(x=alert, line=dict(color=TEXT, dash="dot", width=1))
+            fig.update_yaxes(tickformat=".0%", range=[.5, 1])
+            fig.update_xaxes(title="Trigger: P(≥ Poor)")
+            st.plotly_chart(plotly_base(fig, 320), use_container_width=True, config=PLOTLY_CFG)
+
+    with st.expander("Nowcast leaderboard (held-out cities) and what drives the estimate"):
+        x1, x2 = st.columns([1.3, 1])
+        x1.dataframe(nc.board.style.format({c: "{:.3f}" for c in nc.board.columns if c != "Model"})
+                     .highlight_max(subset=["Accuracy", "Weighted F1", "Macro F1"], color="#0c4a6e"),
+                     use_container_width=True, hide_index=True)
+        imp = nc.importance.head(12).iloc[::-1]
+        fig = go.Figure(go.Bar(x=imp["gain"], y=imp["label"], orientation="h", marker_color=ACCENT,
+                               hovertemplate="%{y}: %{x:.1%}<extra></extra>"))
+        fig.update_xaxes(tickformat=".0%")
+        x2.plotly_chart(plotly_base(fig, 340), use_container_width=True, config=PLOTLY_CFG)
+    with st.expander("Method & limitations"):
+        st.markdown(f"""
+* **Inputs:** weather (temperature, humidity, pressure, wind, cloud, rain, visibility, condition), elevation proxy,
+  latitude/longitude, season, and the same day's AQI/PM2.5 at the {P.NC_K} nearest *other* monitors with their distances.
+  The location's own pollutant readings and history are never used.
+* **Validation:** {P.NC_FOLDS}-fold cross-validation grouped by city, so every score comes from cities the model never saw.
+  Offline-station estimates use the fold model that excluded that station.
+* **Distance-aware blend:** beyond {P.NC_BLEND[0]:.0f} km the estimate shifts toward a weather-only model, fully by {P.NC_BLEND[1]:.0f} km,
+  because distant monitors stop being informative.
+* **Limitations:** grid-cell weather is interpolated from stations; feeding a gridded weather product (e.g. a numerical
+  weather model) would make off-network estimates truly independent. Observations are one snapshot per day (≈19–23 UTC), so
+  the model cannot represent the daily cycle. Cells over open sea are shown but not meaningful. Estimates support, and do
+  not replace, official advisories.
+""")
+
+
 # ============================================================================ sidebar
 with st.sidebar:
     html('<div class="sb-title">☷&nbsp; PARAMETERS &amp; CONFIG</div>')
-    page = st.radio("Navigation", ["Overview & Forecast", "Model Diagnostics", "Spatial Telemetry"],
-                    label_visibility="collapsed")
+    page = st.radio("Navigation", ["Overview & Forecast", NOWCAST_PAGE, "Model Diagnostics",
+                                   "Spatial Telemetry"], label_visibility="collapsed")
 
     html('<div class="sb-label">TARGET REGION</div>')
     region_opts = list(P.REGIONS.keys()) + ["All Asia"]
     region = st.selectbox("Target region", region_opts, label_visibility="collapsed")
     pool = CITY_INFO if region == "All Asia" else CITY_INFO[CITY_INFO["region"] == region]
+
+    if page == NOWCAST_PAGE:
+        html('<div class="sb-label">OBSERVATION SNAPSHOT</div>')
+        nc_date = st.select_slider("Snapshot date", options=DATES, value=DATES[-1], key="nc_date",
+                                   format_func=lambda d: pd.Timestamp(d).strftime("%d %b %Y"))
+        html('<div class="sb-label">SIMULATE MONITOR OUTAGE</div>')
+        nc_offline = st.multiselect("Treat as offline", list(pool.index), key=f"nc_offline::{region}",
+                                    label_visibility="collapsed", max_selections=12,
+                                    placeholder="Hide stations to test the nowcast…")
+        html('<div class="sb-label">COVERAGE RADIUS</div>')
+        nc_radius = st.slider("Estimate up to this far from a monitor (km)", 50, 600, 250, 25)
+        html('<div class="sb-label">HEALTH-ALERT TRIGGER</div>')
+        nc_alert = st.slider("Alert when P(≥ Poor) is at least", 0.10, 0.70, P.NC_ALERT_DEFAULT, 0.05)
+        html(f'''<div class="sb-card">
+        <div class="row"><span class="k">Inputs</span><span>Weather · place · network</span></div>
+        <div class="row"><span class="k">Horizon</span><span style="color:#34d399">Now (same day)</span></div>
+        </div>''')
+
+if page == NOWCAST_PAGE:
+    render_nowcast(region, pool, nc_date, tuple(nc_offline), nc_radius, nc_alert)
+    footer()
+    st.stop()
+
+with st.sidebar:
     default_st = [c for c in P.DEFAULT_STATIONS.get(region, []) if c in pool.index] or \
         list(pool.index[:6])
 
@@ -267,32 +627,12 @@ daily_wmean = hist.groupby("date").apply(
     lambda g: np.average(g["target_aqi_class"], weights=g["city_population"]), include_groups=False)
 
 
-def legend_html():
-    return '<div class="legend">' + "".join(
-        f'<span><span class="dot" style="background:{META[c]["color"]}"></span>&nbsp;'
-        f'Scale {c} ({META[c]["label"]})</span>' for c in P.CLASSES) + "</div>"
-
-
 # ============================================================================ map builder
 def build_map(points: pd.DataFrame, basemap: str, cls_col: str, overlay=True, labels=True,
               height=520):
     m = folium.Map(location=[points["geo_lat"].mean(), points["geo_lon"].mean()], zoom_start=5,
                    tiles=None, control_scale=True, prefer_canvas=True)
-    if basemap == "Satellite Hybrid":
-        folium.TileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-                         attr="Esri World Imagery", name="Satellite").add_to(m)
-        folium.TileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
-                         attr="Esri", name="Labels", overlay=True, opacity=.8).add_to(m)
-    elif basemap == "Dark Canvas":
-        esri = "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/"
-        folium.TileLayer(esri + "World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
-                         attr="Esri, HERE, Garmin, © OpenStreetMap contributors", name="Dark Canvas",
-                         max_zoom=16).add_to(m)
-        folium.TileLayer(esri + "World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}",
-                         attr="Esri", name="Dark labels", overlay=True, max_zoom=16).add_to(m)
-    else:
-        folium.TileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}",
-                         attr="Esri World Topo", name="Terrain").add_to(m)
+    add_basemap(m, basemap)
 
     for _, r in points.iterrows():
         c = int(r[cls_col])
@@ -603,7 +943,4 @@ else:
                 subset=["Stagnation"], cmap="Blues", vmin=0, vmax=1),
                 use_container_width=True, hide_index=True)
 
-html(f'''<div class="sec-sub" style="margin-top:1.5rem;text-align:center">
-AeroPredict Asia {P.ARTIFACT_VERSION} · WQD7003 Data Analytics · source: asia_air_pollution_cleaned.xlsx
-({art.meta["first_date"]:%d %b} – {art.meta["last_date"]:%d %b %Y}) · AQI scale 1–5 (OpenWeather) · forecasts are
-model estimates, not official advisories</div>''')
+footer()

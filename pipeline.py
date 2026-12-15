@@ -15,6 +15,7 @@ Two model families are built from asia_air_pollution_cleaned.xlsx:
 """
 from __future__ import annotations
 
+import hashlib
 import os
 from dataclasses import dataclass, field
 
@@ -27,7 +28,8 @@ from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score,
                              mean_absolute_error)
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import GroupKFold, train_test_split
+from sklearn.neighbors import BallTree
 from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import LabelEncoder, OneHotEncoder, StandardScaler
 from sklearn.tree import DecisionTreeClassifier
@@ -414,10 +416,17 @@ def train_all(df: pd.DataFrame) -> Artifacts:
     )
 
 
+def data_digest(path: str = DATA_PATH) -> str:
+    with open(path, "rb") as fh:
+        return hashlib.md5(fh.read()).hexdigest()[:12]
+
+
 def load_artifacts(path: str = DATA_PATH) -> Artifacts:
-    """Train once, then reuse a disk cache keyed by the data file's mtime."""
+    """Train once, then reuse a disk cache keyed by the data file's content."""
     os.makedirs(CACHE_DIR, exist_ok=True)
-    key = f"{int(os.path.getmtime(path))}_{ARTIFACT_VERSION}"
+    # key on the file's content (not mtime, which changes on every git clone) so the
+    # pretrained cache shipped in the repo is reused when deployed
+    key = f"{data_digest(path)}_{ARTIFACT_VERSION}"
     cache = os.path.join(CACHE_DIR, f"artifacts_{key}.joblib")
     if os.path.exists(cache):
         try:
@@ -465,3 +474,332 @@ def stagnation(row) -> tuple[str, str, float]:
     if idx >= 0.35:
         return "Weak Ventilation", "Limited mixing", idx
     return "Good Dispersion", "Well-mixed", idx
+
+
+# ============================================================================= SAME-DAY NOWCAST
+# Estimate the CURRENT AQI class at a place with no monitor, from
+#   * weather at that place (observed, or interpolated from nearby stations),
+#   * location and season, and
+#   * same-day readings from the surrounding monitoring network.
+# The place's own pollutant readings and AQI history are never used, so the
+# estimate is available wherever weather is. Validation holds out whole cities
+# (GroupKFold by city) to mimic a location the model has never seen a monitor at.
+
+NOWCAST_VERSION = "nc1.0.0"
+EARTH_R = 6371.0
+NC_K = 8                                   # neighbouring monitors consulted
+NC_FOLDS = 5
+NC_BLEND = (200.0, 600.0)                  # km: weather-only share ramps 0 -> 1 over this range
+NC_ALERT_DEFAULT = 0.30                    # P(class >= Poor) that triggers a precautionary alert
+DIST_BINS = [0, 100, 200, 400, 20000]
+DIST_LABELS = ["< 100 km", "100–200 km", "200–400 km", "> 400 km"]
+WEATHER_MAIN = ["Clear", "Clouds", "Rain", "Drizzle", "Thunderstorm", "Mist", "Haze", "Fog",
+                "Smoke", "Dust", "Snow"]
+
+NC_WX = ["temp", "humidity", "pressure", "elev_hpa", "visibility", "clouds_all", "wind_speed",
+         "wind_u", "wind_v", "rain_1h", "wx_code"]
+NC_LOC = ["geo_lat", "geo_lon", "doy_sin", "doy_cos"]
+NC_NB = ["nb_idw_aqi", "nb_idw_pm25", "nb_near_aqi", "nb_near_km", "nb_k3_km", "nb_max_aqi",
+         "nb_std_aqi"]
+NC_FEATURES = NC_WX + NC_LOC + NC_NB
+NC_WX_ONLY = NC_WX + NC_LOC
+# raw weather fields a user can supply (or that are interpolated for a grid cell)
+NC_INPUTS = ["temp", "humidity", "pressure", "elev_hpa", "visibility", "clouds_all",
+             "wind_speed", "wind_deg", "rain_1h"]
+
+NC_FRIENDLY = {
+    "nb_idw_aqi": "Nearby monitors: distance-weighted AQI", "nb_idw_pm25": "Nearby monitors: PM2.5",
+    "nb_near_aqi": "Nearest monitor AQI", "nb_near_km": "Distance to nearest monitor",
+    "nb_k3_km": "Distance to 3rd-nearest monitor", "nb_max_aqi": "Worst of 5 nearest monitors",
+    "nb_std_aqi": "Spread among nearby monitors", "temp": "Temperature", "humidity": "Humidity",
+    "pressure": "Pressure", "elev_hpa": "Elevation (pressure proxy)", "visibility": "Visibility",
+    "clouds_all": "Cloud cover", "wind_speed": "Wind speed", "wind_u": "Wind (east–west)",
+    "wind_v": "Wind (north–south)", "rain_1h": "Rain (1 h)", "wx_code": "Weather condition",
+    "geo_lat": "Latitude", "geo_lon": "Longitude", "doy_sin": "Season (sin)", "doy_cos": "Season (cos)",
+}
+
+# same-day public-health guidance per AQI class (OpenWeather 1–5 scale)
+HEALTH_ADVICE = {
+    1: {"General public": "Ideal for outdoor activity.",
+        "Sensitive groups": "No precautions needed.",
+        "Schools & outdoor events": "Normal outdoor schedule.",
+        "Outdoor workers": "Normal work."},
+    2: {"General public": "Outdoor activity is fine.",
+        "Sensitive groups": "Unusually sensitive people should watch for symptoms.",
+        "Schools & outdoor events": "Normal outdoor schedule.",
+        "Outdoor workers": "Normal work."},
+    3: {"General public": "Fine for most people; consider shortening intense exercise.",
+        "Sensitive groups": "Reduce prolonged or heavy outdoor exertion; keep reliever medication at hand.",
+        "Schools & outdoor events": "Move strenuous PE indoors for pupils with asthma.",
+        "Outdoor workers": "Schedule heavy tasks for cleaner hours and take regular breaks."},
+    4: {"General public": "Reduce prolonged outdoor exertion.",
+        "Sensitive groups": "Avoid outdoor exertion; stay indoors with windows closed.",
+        "Schools & outdoor events": "Hold PE and recess indoors; postpone outdoor events.",
+        "Outdoor workers": "Rotate tasks and provide well-fitted N95/FFP2 masks."},
+    5: {"General public": "Avoid outdoor exertion; wear a well-fitted N95 mask outdoors.",
+        "Sensitive groups": "Remain indoors, use an air purifier, seek care if symptoms appear.",
+        "Schools & outdoor events": "Cancel outdoor activities; follow local authority guidance.",
+        "Outdoor workers": "Limit outdoor work; respirators and frequent indoor breaks."},
+}
+
+
+@dataclass
+class NowcastArtifacts:
+    full_models: list                      # one per fold: weather + location + neighbours
+    wx_models: list                        # one per fold: weather + location only
+    city_fold: dict                        # city -> fold whose models never saw it
+    oof: pd.DataFrame                      # out-of-fold estimates for every city-day
+    board: pd.DataFrame                    # spatial-CV leaderboard
+    by_distance: pd.DataFrame              # accuracy by distance to nearest monitor
+    alerts: pd.DataFrame                   # alert threshold -> recall / precision
+    importance: pd.DataFrame
+    meta: dict = field(default_factory=dict)
+
+
+def _wx_code(s: pd.Series) -> np.ndarray:
+    lut = {w: i for i, w in enumerate(WEATHER_MAIN)}
+    return s.map(lambda v: lut.get(v, -1)).to_numpy()
+
+
+def nc_static(d: pd.DataFrame, date: pd.Timestamp | None = None) -> pd.DataFrame:
+    """Derived weather / season features from raw inputs (wind_deg, weather_main, date)."""
+    d = d.copy()
+    rad = np.radians(d["wind_deg"].astype(float))
+    d["wind_u"] = -d["wind_speed"] * np.sin(rad)
+    d["wind_v"] = -d["wind_speed"] * np.cos(rad)
+    doy = (d["date"] if date is None else pd.Series(date, index=d.index)).dt.dayofyear
+    d["doy_sin"] = np.sin(2 * np.pi * doy / 365.25)
+    d["doy_cos"] = np.cos(2 * np.pi * doy / 365.25)
+    d["wx_code"] = _wx_code(d["weather_main"])
+    return d
+
+
+def neighbour_query(t_lat, t_lon, mon: pd.DataFrame, exclude_self=False, k=NC_K):
+    """Distances (km) and row positions of the k nearest monitors in `mon`."""
+    tree = BallTree(np.radians(mon[["geo_lat", "geo_lon"]].to_numpy()), metric="haversine")
+    kk = min(k + int(exclude_self), len(mon))
+    d, i = tree.query(np.radians(np.c_[t_lat, t_lon]), k=kk)
+    if exclude_self:
+        d, i = d[:, 1:], i[:, 1:]
+    return d * EARTH_R, i
+
+
+def neighbour_features(d_km, idx, mon: pd.DataFrame) -> pd.DataFrame:
+    aqi = mon["target_aqi_class"].to_numpy()[idx].astype(float)
+    pm = np.log1p(mon["pm2_5"].to_numpy()[idx])
+    w = 1 / np.maximum(d_km, 5.0) ** 2
+    k5 = min(5, aqi.shape[1])
+    return pd.DataFrame({
+        "nb_idw_aqi": (w * aqi).sum(1) / w.sum(1),
+        "nb_idw_pm25": (w * pm).sum(1) / w.sum(1),
+        "nb_near_aqi": aqi[:, 0],
+        "nb_near_km": d_km[:, 0],
+        "nb_k3_km": d_km[:, min(2, d_km.shape[1] - 1)],
+        "nb_max_aqi": aqi[:, :k5].max(1),
+        "nb_std_aqi": aqi[:, :k5].std(1),
+    })
+
+
+def interpolate_weather(d_km, idx, mon: pd.DataFrame) -> pd.DataFrame:
+    """Inverse-distance-weighted weather at target points from neighbouring stations
+    (stands in for gridded weather where no station reports)."""
+    w = 1 / np.maximum(d_km, 5.0) ** 2
+    w = w / w.sum(1, keepdims=True)
+    out = {}
+    for c in ["temp", "humidity", "pressure", "elev_hpa", "visibility", "clouds_all", "rain_1h",
+              "wind_speed"]:
+        out[c] = (w * mon[c].to_numpy(dtype=float)[idx]).sum(1)
+    u = (w * (-mon["wind_speed"] * np.sin(np.radians(mon["wind_deg"]))).to_numpy()[idx]).sum(1)
+    v = (w * (-mon["wind_speed"] * np.cos(np.radians(mon["wind_deg"]))).to_numpy()[idx]).sum(1)
+    out["wind_deg"] = (np.degrees(np.arctan2(-u, -v)) + 360) % 360
+    out["weather_main"] = mon["weather_main"].to_numpy()[idx[:, 0]]   # nearest station's
+    return pd.DataFrame(out)
+
+
+def nowcast_frame(fr: pd.DataFrame) -> pd.DataFrame:
+    """One row per city-day with nowcast features; neighbours exclude the city itself."""
+    d = fr.copy()
+    d["elev_hpa"] = d["sea_level"] - d["grnd_level"]
+    d = nc_static(d)
+    parts = []
+    for _, day in d.groupby("date"):
+        dk, ix = neighbour_query(day["geo_lat"], day["geo_lon"], day, exclude_self=True)
+        parts.append(neighbour_features(dk, ix, day).set_index(day.index))
+    return d.join(pd.concat(parts))
+
+
+def _nc_xgb():
+    return XGBClassifier(objective="multi:softprob", eval_metric="mlogloss", tree_method="hist",
+                         n_estimators=400, learning_rate=0.05, max_depth=4, min_child_weight=20,
+                         subsample=0.8, colsample_bytree=0.8, reg_lambda=5.0,
+                         random_state=42, n_jobs=-1)
+
+
+def blend_share(dist_km) -> np.ndarray:
+    lo, hi = NC_BLEND
+    return np.clip((np.asarray(dist_km, dtype=float) - lo) / (hi - lo), 0, 1)
+
+
+def _blend(p_full, p_wx, dist_km):
+    s = blend_share(dist_km)[:, None]
+    return (1 - s) * p_full + s * p_wx
+
+
+def train_nowcast(fr: pd.DataFrame) -> NowcastArtifacts:
+    d = nowcast_frame(fr)
+    y = d["target_aqi_class"].to_numpy()
+    cities = d["city_name"].to_numpy()
+    p_full, p_wx = np.zeros((len(d), 5)), np.zeros((len(d), 5))
+    full_models, wx_models, city_fold = [], [], {}
+    for f, (tr, te) in enumerate(GroupKFold(NC_FOLDS).split(d, y, cities)):
+        mf = _nc_xgb().fit(d.iloc[tr][NC_FEATURES], y[tr] - 1)
+        mw = _nc_xgb().fit(d.iloc[tr][NC_WX_ONLY], y[tr] - 1)
+        p_full[te] = mf.predict_proba(d.iloc[te][NC_FEATURES])
+        p_wx[te] = mw.predict_proba(d.iloc[te][NC_WX_ONLY])
+        full_models.append(mf)
+        wx_models.append(mw)
+        city_fold.update({c: f for c in np.unique(cities[te])})
+    proba = _blend(p_full, p_wx, d["nb_near_km"])
+    cls = np.asarray(CLASSES)
+    pred = cls[proba.argmax(1)]
+    near = d["nb_near_aqi"].astype(int).to_numpy()
+    idw = np.clip(np.rint(d["nb_idw_aqi"]), 1, 5).astype(int).to_numpy()
+
+    rows = []
+    for name, p in [("Nowcast (weather + location + nearby monitors)", pred),
+                    ("Weather + location only", cls[p_wx.argmax(1)]),
+                    ("Nearest monitor's AQI", near),
+                    ("Distance-weighted average of nearby monitors", idw)]:
+        rows.append(dict(Model=name, **_metrics(y, p)))
+    board = pd.DataFrame(rows)
+
+    band = pd.cut(d["nb_near_km"], DIST_BINS, labels=DIST_LABELS)
+    by_distance = (pd.DataFrame({"band": band, "Nowcast": pred == y, "Nearest monitor": near == y,
+                                 "Weather only": cls[p_wx.argmax(1)] == y})
+                   .groupby("band", observed=False)
+                   .agg(n=("Nowcast", "size"), **{k: (k, "mean") for k in
+                                                   ["Nowcast", "Nearest monitor", "Weather only"]})
+                   .reset_index())
+
+    hi_true, p_hi = y >= 4, proba[:, 3:].sum(1)
+    alerts = pd.DataFrame([dict(threshold=t, recall=float((p_hi >= t)[hi_true].mean()),
+                                precision=float(hi_true[p_hi >= t].mean()) if (p_hi >= t).any() else np.nan,
+                                flagged=float((p_hi >= t).mean()))
+                           for t in np.round(np.arange(0.10, 0.71, 0.05), 2)])
+    alerts.loc[len(alerts)] = dict(threshold=np.nan, recall=float((near >= 4)[hi_true].mean()),
+                                   precision=float(hi_true[near >= 4].mean()),
+                                   flagged=float((near >= 4).mean()))  # nearest-monitor reference row
+
+    gain = pd.DataFrame([m.get_booster().get_score(importance_type="total_gain") for m in full_models]
+                        ).reindex(columns=NC_FEATURES).fillna(0).mean()
+    imp = pd.DataFrame({"feature": gain.index, "gain": gain.values / gain.sum()})
+    imp["label"] = imp["feature"].map(lambda f: NC_FRIENDLY.get(f, f))
+    imp = imp.sort_values("gain", ascending=False)
+
+    oof = d[["date", "city_name", "country_name", "region", "geo_lat", "geo_lon",
+             "target_aqi_class", "nb_near_km"]].copy()
+    oof["pred"] = pred
+    oof["p_high"] = p_hi
+    return NowcastArtifacts(
+        full_models=full_models, wx_models=wx_models, city_fold=city_fold, oof=oof, board=board,
+        by_distance=by_distance, alerts=alerts, importance=imp,
+        meta=dict(n_rows=len(d), n_cities=len(city_fold), folds=NC_FOLDS,
+                  trained_at=pd.Timestamp.now()))
+
+
+def load_nowcast(art: Artifacts, path: str = DATA_PATH) -> NowcastArtifacts:
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    cache = os.path.join(CACHE_DIR, f"nowcast_{data_digest(path)}_{NOWCAST_VERSION}.joblib")
+    if os.path.exists(cache):
+        try:
+            return joblib.load(cache)
+        except Exception:
+            pass
+    nc = train_nowcast(art.frame)
+    joblib.dump(nc, cache, compress=3)
+    return nc
+
+
+def monitors_on(fr: pd.DataFrame, date: pd.Timestamp, exclude=()) -> pd.DataFrame:
+    """Stations reporting on `date`, minus any treated as offline."""
+    m = fr[(fr["date"] == date) & ~fr["city_name"].isin(exclude)].copy()
+    m["elev_hpa"] = m["sea_level"] - m["grnd_level"]
+    return m.reset_index(drop=True)
+
+
+def nowcast_points(nc: NowcastArtifacts, mon: pd.DataFrame, pts: pd.DataFrame,
+                   date: pd.Timestamp, overrides: dict | None = None,
+                   city_folds: list | None = None) -> pd.DataFrame:
+    """Estimate the current AQI class at arbitrary points (columns geo_lat, geo_lon).
+
+    Weather comes from `pts` when it has the NC_INPUTS columns, else it is interpolated from
+    the monitors; `overrides` replaces individual weather inputs (what-if / local observation).
+    `city_folds` (one fold index per point, or None) picks the fold models that never saw that
+    city, for honest held-out estimates; other points average all folds."""
+    dk, ix = neighbour_query(pts["geo_lat"], pts["geo_lon"], mon)
+    nbf = neighbour_features(dk, ix, mon)
+    have_wx = all(c in pts.columns for c in NC_INPUTS + ["weather_main"])
+    wx = (pts[NC_INPUTS + ["weather_main"]].reset_index(drop=True) if have_wx
+          else interpolate_weather(dk, ix, mon))
+    for k, v in (overrides or {}).items():
+        wx[k] = v
+    X = pd.concat([pts[["geo_lat", "geo_lon"]].reset_index(drop=True), wx, nbf], axis=1)
+    X = nc_static(X, date)
+
+    def avg(models, cols):
+        return sum(m.predict_proba(X[cols]) for m in models) / len(models)
+
+    p_full, p_wx = avg(nc.full_models, NC_FEATURES), avg(nc.wx_models, NC_WX_ONLY)
+    if city_folds is not None:
+        for j, f in enumerate(city_folds):
+            if f is not None:
+                p_full[j] = nc.full_models[f].predict_proba(X[NC_FEATURES].iloc[[j]])[0]
+                p_wx[j] = nc.wx_models[f].predict_proba(X[NC_WX_ONLY].iloc[[j]])[0]
+    proba = _blend(p_full, p_wx, X["nb_near_km"])
+    out = X.copy()
+    out["pred"] = np.asarray(CLASSES)[proba.argmax(1)]
+    out["confidence"] = proba.max(1)
+    out["p_high"] = proba[:, 3:].sum(1)
+    for i, c in enumerate(CLASSES):
+        out[f"p{c}"] = proba[:, i]
+    out["band"] = pd.cut(out["nb_near_km"], DIST_BINS, labels=DIST_LABELS).astype(str)
+    out["nearest_city"] = mon["city_name"].to_numpy()[ix[:, 0]]
+    return out
+
+
+def nowcast_grid(nc: NowcastArtifacts, mon: pd.DataFrame, region_mon: pd.DataFrame,
+                 date: pd.Timestamp, max_km: float, max_cells: int = 1400
+                 ) -> tuple[pd.DataFrame, float]:
+    """Regular lat/lon grid around the region's monitors, keeping cells within max_km of a
+    monitor; the step widens (0.25° increments) until at most max_cells cells remain."""
+    lat0, lat1 = region_mon["geo_lat"].min() - 2, region_mon["geo_lat"].max() + 2
+    lon0, lon1 = region_mon["geo_lon"].min() - 2, region_mon["geo_lon"].max() + 2
+    step = 0.25
+    while True:
+        la, lo = np.meshgrid(np.arange(lat0, lat1, step) + step / 2,
+                             np.arange(lon0, lon1, step) + step / 2)
+        pts = pd.DataFrame({"geo_lat": la.ravel(), "geo_lon": lo.ravel()})
+        if len(pts) <= max_cells * 6:
+            dk, _ = neighbour_query(pts["geo_lat"], pts["geo_lon"], mon, k=1)
+            pts = pts[dk[:, 0] <= max_km].reset_index(drop=True)
+            if len(pts) <= max_cells:
+                break
+        step += 0.25
+    return nowcast_points(nc, mon, pts, date), step
+
+
+def simulate_outage(nc: NowcastArtifacts, fr: pd.DataFrame, date: pd.Timestamp,
+                    hidden: list[str]) -> pd.DataFrame:
+    """Treat `hidden` stations as offline: estimate them from weather + the remaining network,
+    using the fold models that never trained on them, and compare with what they observed."""
+    obs = monitors_on(fr, date)
+    obs = obs[obs["city_name"].isin(hidden)].reset_index(drop=True)
+    if obs.empty:
+        return obs
+    mon = monitors_on(fr, date, exclude=hidden)
+    pts = obs[["geo_lat", "geo_lon"] + NC_INPUTS + ["weather_main"]]
+    est = nowcast_points(nc, mon, pts, date,
+                         city_folds=[nc.city_fold.get(c) for c in obs["city_name"]])
+    for c in ["city_name", "country_name", "target_aqi_class", "pm2_5", "city_population"]:
+        est[c] = obs[c].to_numpy()
+    return est
