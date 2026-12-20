@@ -6,10 +6,12 @@ the city's previous-day readings (lag features), following Data_Modelling.ipynb:
 pollutant readings dropped, cyclical hour/month, VIF-redundant columns dropped,
 label-encoded categoricals.
 
-* Notebook replication: the notebook's 14 models on its stratified 80/20 random split.
-* Production nowcast: the notebook's best model (PROD_MODEL, Tuned LightGBM) evaluated with
-  5-fold cross-validation, so every estimate the app shows comes from a model that did not
-  train on that city-day.
+* Chronological evaluation: every model is trained on city-days before CUTOFF (15 Sep 2026)
+  and tested on the city-days from CUTOFF onwards, which the models have never seen. This is
+  how the nowcast would be used: built on past data, then applied to new days.
+* Notebook models: the notebook's 14 models, with the settings chosen in Data_Modelling.ipynb,
+  refit on the chronological training period.
+* Production nowcast: PROD_MODEL (Tuned Random Forest), the most accurate model on the unseen days.
 """
 from __future__ import annotations
 
@@ -24,7 +26,6 @@ from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
-from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelEncoder, OneHotEncoder, StandardScaler
 from sklearn.tree import DecisionTreeClassifier
@@ -39,11 +40,12 @@ DATA_PATH = os.environ.get(
     _REPO_DATA if os.path.exists(_REPO_DATA) else os.path.join(HERE, "..", _DATA_FILE),
 )
 CACHE_DIR = os.path.join(HERE, ".cache")
-ARTIFACT_VERSION = "v5.1.0"
-PROD_MODEL = "Tuned LightGBM"             # notebook model used for the nowcast (best weighted F1)
+ARTIFACT_VERSION = "v6.0.0"
+PROD_MODEL = "Tuned Random Forest"        # nowcast model: best accuracy and PR AUC on the unseen days
+CUTOFF = pd.Timestamp("2026-09-15")       # train on days before, test on days from this date
+VAL_SHARE = 0.15                          # latest share of the training days used for early stopping
 CLASSES = [1, 2, 3, 4, 5]
-NC_FOLDS = 5
-NC_ALERT_DEFAULT = 0.30                    # P(class >= Poor) that triggers a precautionary alert
+NC_ALERT_DEFAULT = 0.30                   # P(class >= Poor) that triggers a precautionary alert
 
 AQI_META = {
     1: dict(label="Good", color="#10b981", advice="Air quality is satisfactory"),
@@ -163,7 +165,8 @@ def notebook_matrix_v2(path: str = DATA_PATH):
     """Data_Modelling.ipynb feature recipe, step for step: one-day lag features (only when the
     previous reading is exactly one day earlier, else -1 plus a lag_missing flag), pollutant /
     leakage columns dropped, cyclical hour & month, constant and VIF-redundant columns dropped.
-    Returns (X label-encoded for tree models, X with raw categoricals for Logistic Regression, y)."""
+    Returns (X label-encoded for tree models, X with raw categoricals for Logistic Regression, y,
+    the date of each row)."""
     df = pd.read_excel(path)
     df["date"] = df["collection_time_utc"].dt.normalize()
     s = df.sort_values(["city_name", "date"])
@@ -177,6 +180,7 @@ def notebook_matrix_v2(path: str = DATA_PATH):
     lag_cols = [f"{c}_lag1" for c in NB_LAG_SOURCE] + ["aqi_lag1", "pm2_5_roll3", "aqi_roll3"]
     df["lag_missing"] = df["aqi_lag1"].isna().astype(int)
     df[lag_cols] = df[lag_cols].fillna(-1)
+    dates = df["date"].copy()
     df = df.drop(columns=["date"] + NB_DROP_V2)
     df["hour_sin"] = np.sin(2 * np.pi * df["hour"] / 24)
     df["hour_cos"] = np.cos(2 * np.pi * df["hour"] / 24)
@@ -189,7 +193,7 @@ def notebook_matrix_v2(path: str = DATA_PATH):
     X = X_raw.copy()
     for c in X.select_dtypes(include="object").columns:
         X[c] = LabelEncoder().fit_transform(X[c])
-    return X, X_raw, y
+    return X, X_raw, y, dates
 
 
 FAMILY_COLORS = {"Decision Tree": "#f59e0b", "Random Forest": "#10b981", "Logistic Regression": "#94a3b8",
@@ -243,7 +247,7 @@ def notebook_models_v2(num_cols, cat_cols):
         ("Pruned XGBoost", "XGBoost", "xgb",
          _xgb(n_estimators=2000, learning_rate=0.05, max_depth=5, min_child_weight=10, gamma=1,
               subsample=0.8, colsample_bytree=0.7, reg_lambda=10, early_stopping_rounds=50),
-         "depth 5 · gamma 1 · λ=10 · lr 0.05 · early stopping (15% validation)"),
+         "depth 5 · gamma 1 · λ=10 · lr 0.05 · early stopping on the latest 15% of training days"),
         ("LightGBM", "LightGBM", "lgbm",
          LGBMClassifier(objective="multiclass", random_state=42, n_jobs=-1, verbose=-1), "default"),
         ("Tuned LightGBM", "LightGBM", "lgbm",
@@ -255,7 +259,7 @@ def notebook_models_v2(num_cols, cat_cols):
          LGBMClassifier(objective="multiclass", n_estimators=3000, learning_rate=0.05, num_leaves=15,
                         min_child_samples=100, subsample=0.8, subsample_freq=1, colsample_bytree=0.7,
                         reg_lambda=10, random_state=42, n_jobs=-1, verbose=-1),
-         "15 leaves · min_child_samples 100 · λ=10 · lr 0.05 · early stopping"),
+         "15 leaves · min_child_samples 100 · λ=10 · lr 0.05 · early stopping on the latest 15% of training days"),
     ]
 
 
@@ -282,14 +286,18 @@ def _importance(kind, est, columns):
 
 
 def train_notebook_models(path: str = DATA_PATH, log=print):
-    """Fit the notebook's 14 models on its stratified 80/20 split and keep test-set probabilities,
-    so the app can compute any diagnostic for any model."""
-    X, X_raw, y = notebook_matrix_v2(path)
-    Xtr, Xte, ytr, yte = train_test_split(X, y, test_size=0.2, stratify=y, random_state=42)
+    """Fit the notebook's 14 models on the city-days before CUTOFF and keep their probabilities for
+    the city-days from CUTOFF onwards, so the app can compute any diagnostic for any model."""
+    X, X_raw, y, dates = notebook_matrix_v2(path)
+    tr = (dates < CUTOFF).to_numpy()
+    Xtr, Xte, ytr, yte = X[tr], X[~tr], y[tr], y[~tr]
     Xtr_raw, Xte_raw = X_raw.loc[Xtr.index], X_raw.loc[Xte.index]
     cat_cols = X_raw.select_dtypes(include="object").columns.tolist()
     num_cols = [c for c in X_raw.columns if c not in cat_cols]
-    Xfit, Xval, yfit, yval = train_test_split(Xtr, ytr, test_size=0.15, stratify=ytr, random_state=42)
+    # early stopping watches the latest training days, so it also never sees the test period
+    order = dates[tr].sort_values(kind="stable").index
+    n_val = int(round(VAL_SHARE * len(order)))
+    Xfit, Xval, yfit, yval = X.loc[order[:-n_val]], X.loc[order[-n_val:]], y.loc[order[:-n_val]], y.loc[order[-n_val:]]
 
     models, fitted_lr = [], None
     for name, family, kind, est, settings in notebook_models_v2(num_cols, cat_cols):
@@ -322,7 +330,7 @@ def train_notebook_models(path: str = DATA_PATH, log=print):
                            importance=_importance(kind, est, list(X.columns))))
         del est
     return dict(models=models, y_test=yte.to_numpy(), n_train=len(Xtr), n_test=len(Xte),
-                n_features=X.shape[1], features=list(X.columns))
+                n_features=X.shape[1], features=list(X.columns), cutoff=CUTOFF)
 
 
 def summarise(y, proba, train_acc=None) -> dict:
@@ -350,84 +358,82 @@ FRAME_COLS = ["date", "city_name", "country_name", "region", "geo_lat", "geo_lon
 
 @dataclass
 class Artifacts:
-    frame: pd.DataFrame                    # one row per city-day: observations + nowcast estimate
-    board: pd.DataFrame                    # 5-fold CV: production RF vs previous-reading baseline
-    notebook_board: pd.DataFrame           # notebook replication (random 80/20 split), 14 models
-    confusion: np.ndarray                  # production RF, out-of-fold
-    alerts: pd.DataFrame                   # alert threshold -> recall / precision
+    frame: pd.DataFrame                    # one row per city-day: observations (+ nowcast on the test days)
+    board: pd.DataFrame                    # test days: production nowcast vs yesterday's-class baseline
+    notebook_board: pd.DataFrame           # the 14 notebook models on the chronological split
+    confusion: np.ndarray                  # production nowcast, test days
+    alerts: pd.DataFrame                   # alert threshold -> recall / precision (test days)
     importance: pd.DataFrame
-    daily_acc: pd.DataFrame                # date x method accuracy
+    daily_acc: pd.DataFrame                # date x method accuracy (test days)
     nb: dict = field(default_factory=dict) # per-model test probabilities / importance (train_notebook_models)
     meta: dict = field(default_factory=dict)
 
 
 def train_all(df: pd.DataFrame, path: str = DATA_PATH) -> Artifacts:
-    Xn, _, _ = notebook_matrix_v2(path)
+    Xn, _, yn, dn = notebook_matrix_v2(path)
     X = Xn.iloc[df["_row"].to_numpy()].reset_index(drop=True)   # notebook features, aligned to df rows
     y = df["target_aqi_class"].reset_index(drop=True)
     yv = y.to_numpy()
+    test = (df["date"] >= CUTOFF).to_numpy()
 
-    # ---------- notebook replication: 14 models, current Data_Modelling.ipynb recipe (80/20 split)
+    # ---------- the 14 notebook models on the chronological split
     nb = train_notebook_models(path)
     notebook_board = (pd.DataFrame([dict(Model=m["name"], **summarise(nb["y_test"], m["proba"], m["train_acc"]))
                                     for m in nb["models"]])
                       .sort_values("Weighted F1", ascending=False).reset_index(drop=True))
 
-    # ---------- production nowcast: PROD_MODEL, out-of-fold over every city-day
+    # ---------- production nowcast: PROD_MODEL trained on the days before CUTOFF, applied to the rest
     from sklearn.base import clone
     spec = next(m for m in notebook_models_v2([], []) if m[0] == PROD_MODEL)
-    proba, imps = np.zeros((len(X), 5)), []
-    for tr, te in StratifiedKFold(NC_FOLDS, shuffle=True, random_state=42).split(X, y):
-        mdl = clone(spec[3])
-        if spec[2] == "xgb":
-            mdl.fit(X.iloc[tr], y.iloc[tr] - 1)
-        else:
-            mdl.fit(X.iloc[tr], y.iloc[tr])
-        proba[te] = mdl.predict_proba(X.iloc[te])
-        imps.append(_importance(spec[2], mdl, list(X.columns)).set_index("feature")["gain"]
-                    .reindex(X.columns).to_numpy())
-        del mdl
-    pred = np.asarray(CLASSES)[proba.argmax(1)]
+    tr_n = (dn < CUTOFF).to_numpy()
+    mdl = clone(spec[3])
+    off = 1 if spec[2] == "xgb" else 0
+    mdl.fit(Xn[tr_n], yn[tr_n] - off)
+    proba = np.full((len(X), 5), np.nan)
+    proba[test] = mdl.predict_proba(X[test])
+    imp = _importance(spec[2], mdl, list(X.columns))
+    del mdl
 
     fr = df[FRAME_COLS].copy()
     fr["observed"] = yv
+    fr["in_test"] = test
     fr["has_lag"] = X["lag_missing"].to_numpy() == 0
-    fr["pred"] = pred
+    fr["pred"] = np.where(test, np.asarray(CLASSES)[np.nan_to_num(proba).argmax(1)], np.nan)
     fr["confidence"] = proba.max(1)
     fr["p_high"] = proba[:, 3:].sum(1)
     for i, c in enumerate(CLASSES):
         fr[f"p{c}"] = proba[:, i]
+    # baseline: yesterday's AQI class, only when the previous reading is exactly one day earlier
+    fr["prev_observed"] = np.where(fr["has_lag"], X["aqi_lag1"].to_numpy(), np.nan)
     fr = fr.sort_values(["city_name", "date"]).reset_index(drop=True)
-    fr["prev_observed"] = fr.groupby("city_name")["observed"].shift(1)  # baseline: last reading
-    ok = fr["prev_observed"].notna()
 
+    ts = fr[fr["in_test"]]
+    ok = ts["prev_observed"].notna()
     board = pd.DataFrame([
-        dict(Model=f"Nowcast: {PROD_MODEL} (5-fold, out-of-fold)", **_metrics(fr["observed"], fr["pred"])),
-        dict(Model="Baseline: city's previous reading",
-             **_metrics(fr.loc[ok, "observed"], fr.loc[ok, "prev_observed"].astype(int))),
+        dict(Model=f"Nowcast: {PROD_MODEL} (trained before {CUTOFF:%d %b})",
+             **_metrics(ts["observed"], ts["pred"].astype(int))),
+        dict(Model="Baseline: yesterday's AQI class",
+             **_metrics(ts.loc[ok, "observed"], ts.loc[ok, "prev_observed"].astype(int))),
     ])
 
-    hi_true, p_hi = fr["observed"].to_numpy() >= 4, fr["p_high"].to_numpy()
+    hi_true, p_hi = ts["observed"].to_numpy() >= 4, ts["p_high"].to_numpy()
     alerts = pd.DataFrame([dict(threshold=t, recall=float((p_hi >= t)[hi_true].mean()),
                                 precision=float(hi_true[p_hi >= t].mean()) if (p_hi >= t).any() else np.nan,
                                 flagged=float((p_hi >= t).mean()))
                            for t in np.round(np.arange(0.10, 0.71, 0.05), 2)])
 
-    imp = pd.DataFrame({"feature": X.columns, "gain": np.mean(imps, axis=0)})
-    imp["label"] = imp["feature"].map(lambda f: FRIENDLY.get(f, f.replace("_", " ").capitalize()))
-    imp = imp.sort_values("gain", ascending=False)
-
     daily_acc = pd.concat([
-        pd.DataFrame({"date": fr["date"], "model": "Nowcast", "hit": fr["pred"] == fr["observed"]}),
-        pd.DataFrame({"date": fr.loc[ok, "date"], "model": "Previous reading",
-                      "hit": fr.loc[ok, "prev_observed"] == fr.loc[ok, "observed"]}),
+        pd.DataFrame({"date": ts["date"], "model": "Nowcast", "hit": ts["pred"] == ts["observed"]}),
+        pd.DataFrame({"date": ts.loc[ok, "date"], "model": "Previous reading",
+                      "hit": ts.loc[ok, "prev_observed"] == ts.loc[ok, "observed"]}),
     ]).groupby(["date", "model"])["hit"].mean().rename("accuracy").reset_index()
 
     return Artifacts(
         frame=fr, board=board, notebook_board=notebook_board,
-        confusion=confusion_matrix(fr["observed"], fr["pred"], labels=CLASSES),
+        confusion=confusion_matrix(ts["observed"], ts["pred"].astype(int), labels=CLASSES),
         alerts=alerts, importance=imp, daily_acc=daily_acc, nb=nb,
-        meta=dict(n_rows=len(fr), n_cities=fr["city_name"].nunique(), folds=NC_FOLDS,
+        meta=dict(n_rows=len(fr), n_cities=fr["city_name"].nunique(), n_train=int((~test).sum()),
+                  n_test=int(test.sum()), cutoff=CUTOFF,
                   first_date=fr["date"].min(), last_date=fr["date"].max(),
                   trained_at=pd.Timestamp.now()),
     )
