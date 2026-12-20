@@ -1,5 +1,5 @@
 __pycache__/
 *.pyc
 .cache/*
-!.cache/artifacts_*_v5.1.0.joblib
+!.cache/artifacts_*_v6.0.0.joblib
 .DS_Store

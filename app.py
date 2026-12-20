@@ -178,7 +178,9 @@ def get_artifacts(version: str):
 
 art = get_artifacts(P.ARTIFACT_VERSION)
 FR = art.frame
-DATES = sorted(FR["date"].dropna().unique())
+DATES = sorted(FR["date"].dropna().unique())                       # every reported day
+TEST_DATES = sorted(FR.loc[FR["in_test"], "date"].dropna().unique())  # days with a nowcast (unseen by the model)
+CUTOFF = pd.Timestamp(art.meta["cutoff"])
 CITY_INFO = (FR.groupby("city_name")
              .agg(country=("country_name", "first"), region=("region", "first"),
                   pop=("city_population", "first"), lat=("geo_lat", "first"),
@@ -214,12 +216,14 @@ def nc_city_map(rows: pd.DataFrame, alert: float, labels: bool, cls_col="pred", 
                    tiles=None, control_scale=True, prefer_canvas=True)
     add_basemap(m, basemap)
     for _, r in rows.iterrows():
-        c, o = int(r["pred"]), int(r["observed"])
+        o = int(r["observed"])
+        has_nc = pd.notna(r["pred"])
         col = META[int(r[cls_col])]["color"]
-        hot = r["p_high"] >= alert
-        tip = (f"<b>{r['city_name']}</b>, {r['country_name']}<br>"
-               f"Nowcast: <b>Scale {c} ({META[c]['label']})</b> · conf {r['confidence']:.0%}<br>"
-               f"P(≥ Poor) {r['p_high']:.0%}{' · ⚠ ALERT' if hot else ''}<br>"
+        hot = has_nc and r["p_high"] >= alert
+        nc_txt = (f"Nowcast: <b>Scale {int(r['pred'])} ({META[int(r['pred'])]['label']})</b> · conf {r['confidence']:.0%}<br>"
+                  f"P(≥ Poor) {r['p_high']:.0%}{' · ⚠ ALERT' if hot else ''}<br>" if has_nc else
+                  "Nowcast: — (training period)<br>")
+        tip = (f"<b>{r['city_name']}</b>, {r['country_name']}<br>" + nc_txt +
                f"Reported: Scale {o} ({META[o]['label']})<br>"
                f"{r['temp']:.1f} °C · RH {r['humidity']:.0f}% · wind {r['wind_speed'] * 3.6:.1f} km/h · {r['weather_main']}")
         if hot:
@@ -255,9 +259,10 @@ def render_nowcast(region, cities, date, alert):
     topbar("ST.NOWCAST")
     html(f'''<div class="card hero">
     <h1>📡 Same-Day AQI Nowcast for Dataset Cities</h1>
-    <span class="chip ok">● OUT-OF-FOLD ESTIMATES</span>&nbsp; <span class="chip">AS OF {date:%d %b %Y}</span>
+    <span class="chip ok">● UNSEEN DAYS · TRAINED BEFORE {CUTOFF:%d %b}</span>&nbsp; <span class="chip">AS OF {date:%d %b %Y}</span>
     <div class="meta">Estimates each city's <b>current</b> AQI class from its <b>weather, location, time and
-    yesterday's readings</b> (today's pollutant readings excluded) with the <b>Data_Modelling.ipynb {P.PROD_MODEL}</b>
+    yesterday's readings</b> (today's pollutant readings excluded) with the <b>Data_Modelling.ipynb {P.PROD_MODEL}</b>,
+    trained only on days before {CUTOFF:%d %b %Y}
     · Region: <b>{region}</b>
     &nbsp;•&nbsp; <span class="g">{len(reg)} cities reporting on this date</span></div></div>''')
     st.write("")
@@ -285,9 +290,9 @@ def render_nowcast(region, cities, date, alert):
     with k3:
         html(f'''<div class="card kpi"><div><div class="lbl"><span>NOWCAST ACCURACY</span><span>✓</span></div>
         <div class="big">{ncm["Accuracy"]:.1%}</div>
-        <div class="sub">exact class, {P.NC_FOLDS}-fold cross-validation on all {art.meta["n_rows"]:,} city-days</div></div>
+        <div class="sub">exact class on {art.meta["n_test"]:,} unseen city-days from {CUTOFF:%d %b}</div></div>
         <div class="foot"><span>{delta_html((ncm["Accuracy"] - base["Accuracy"]) * 100, " pts", good_down=False, fmt="{:+.1f}")}
-        vs city's previous reading</span><span>±1 class {ncm["Within ±1 class"]:.0%}</span></div></div>''')
+        vs yesterday's class</span><span>±1 class {ncm["Within ±1 class"]:.0%}</span></div></div>''')
     with k4:
         html(f'''<div class="card kpi"><div><div class="lbl"><span>CHECK VS REPORTED</span><span>⊙</span></div>
         <div class="big">{hits}/{len(sel)}</div>
@@ -357,7 +362,8 @@ def render_nowcast(region, cities, date, alert):
     with b:
         with st.container(border=True):
             html('<div class="sec-title">🚨 Health-Alert Trigger Trade-off</div>'
-                 '<div class="sec-sub">Lower trigger = more Poor+ days caught, more false alarms (all city-days, out-of-fold)</div>')
+                 '<div class="sec-sub">Lower trigger = more Poor+ days caught, more false alarms (unseen days from '
+                 f'{CUTOFF:%d %b})</div>')
             fig = go.Figure()
             fig.add_scatter(x=rec.index, y=rec["recall"], name="Poor+ days caught (recall)", mode="lines+markers",
                             line=dict(color="#fb7185", width=2), hovertemplate="trigger %{x:.2f}: %{y:.1%}<extra></extra>")
@@ -365,18 +371,24 @@ def render_nowcast(region, cities, date, alert):
                             mode="lines+markers", line=dict(color=ACCENT, width=2),
                             hovertemplate="trigger %{x:.2f}: %{y:.1%}<extra></extra>")
             fig.add_vline(x=alert, line=dict(color=TEXT, dash="dot", width=1))
-            fig.update_yaxes(tickformat=".0%", range=[.5, 1])
+            fig.update_yaxes(tickformat=".0%", range=[0, 1.02])
             fig.update_xaxes(title="Trigger: P(≥ Poor)")
             st.plotly_chart(plotly_base(fig, 380), use_container_width=True, config=PLOTLY_CFG)
 
     with st.expander("Method & limitations"):
         st.markdown(f"""
-* **Model:** the **{P.PROD_MODEL}** from `Data_Modelling.ipynb` (best weighted F1 of its 14 models) with the
+* **Model:** the **{P.PROD_MODEL}** from `Data_Modelling.ipynb` (best accuracy, weighted F1 and PR AUC of its 14
+  models on unseen days) with the
   same features: weather, location, time (cyclical hour and month), label-encoded categoricals and the city's
   **previous-day readings** (yesterday's AQI class, PM2.5, PM10, CO, NO₂, O₃, SO₂). Today's pollutant readings are
   excluded, so the estimate does not depend on the reading it replaces.
-* **Honest estimates:** {P.NC_FOLDS}-fold cross-validation over all city-days; each estimate shown comes from the
-  fold model that did not train on that row. (The tuned model scores 100% on its own training rows.)
+* **Honest estimates (chronological split):** the model is trained only on the {art.meta["n_train"]:,} city-days
+  before {CUTOFF:%d %b %Y} and estimates the {art.meta["n_test"]:,} city-days from that date to
+  {art.meta["last_date"]:%d %b %Y}, which it has never seen. This mirrors real use: build on past data, apply to
+  new days. Earlier dates are the training period, so they have no nowcast.
+* **Baseline:** simply repeating yesterday's AQI class is {base["Accuracy"]:.1%} accurate on these days against
+  {ncm["Accuracy"]:.1%} for the model, because air quality persists from day to day. The model's value is its
+  probabilities: they rank cities by risk and drive the health alert.
 * **Missing history:** when a city has no reading from exactly one day earlier ({(~FR["has_lag"]).sum()} of
   {len(FR):,} city-days), lag features are set to -1 and flagged, and estimates are less reliable.
 * **Scope:** only the {art.meta["n_cities"]} cities in the dataset. The model knows each city's location and
@@ -403,14 +415,20 @@ with st.sidebar:
                             label_visibility="collapsed", max_selections=20)
 
     html('<div class="sb-label">AS-OF DATE</div>')
-    as_of = pd.Timestamp(st.select_slider("Nowcast date", options=DATES, value=DATES[-1], key="nc_date",
+    date_opts = TEST_DATES if page == NOWCAST_PAGE else DATES
+    as_of = pd.Timestamp(st.select_slider("Nowcast date", options=date_opts, value=date_opts[-1],
+                                          key=f"nc_date::{page == NOWCAST_PAGE}",
                                           format_func=lambda d: pd.Timestamp(d).strftime("%d %b %Y")))
+    if page == NOWCAST_PAGE:
+        st.caption(f"Nowcasts cover {pd.Timestamp(TEST_DATES[0]):%d %b} – {pd.Timestamp(TEST_DATES[-1]):%d %b}: "
+                   f"days after the training period.")
     html('<div class="sb-label">HEALTH-ALERT TRIGGER</div>')
     alert = st.slider("Alert when P(≥ Poor) is at least", 0.10, 0.70, P.NC_ALERT_DEFAULT, 0.05)
     if page == "Spatial Telemetry":
         lookback = st.slider("Lookback (days)", 7, 30, 14)
     html(f'''<div class="sb-card">
     <div class="row"><span class="k">Model</span><span>{P.PROD_MODEL} (notebook)</span></div>
+    <div class="row"><span class="k">Trained on</span><span>days before {CUTOFF:%d %b}</span></div>
     <div class="row"><span class="k">Inputs</span><span>Weather · place · time · lags</span></div>
     <div class="row"><span class="k">Horizon</span><span style="color:#34d399">Now (same day)</span></div>
     </div>''')
@@ -425,7 +443,6 @@ elif page == "Model Diagnostics":
                                  precision_recall_fscore_support, roc_curve)
 
     topbar("ST.DIAGNOSTICS")
-    PROD = f"Production nowcast · {P.PROD_MODEL} (5-fold OOF)"
     NB_BY_NAME = {m["name"]: m for m in art.nb["models"]}
     # emphasis palette (validated on the card surface): selected / compared / every other model
     SEL_COL, CMP_COL, REST_COL = "#338ced", "#e24d8b", "#64748b"
@@ -441,16 +458,12 @@ elif page == "Model Diagnostics":
     }
 
     def bundle(name: str) -> dict:
-        """y_true, probabilities and metadata for one model (hold-out set, or out-of-fold for production)."""
-        if name == PROD:
-            return dict(y=FR["observed"].to_numpy(), proba=FR[[f"p{c}" for c in P.CLASSES]].to_numpy(),
-                        train_acc=None, importance=art.importance, family="Production",
-                        settings=f"{NB_BY_NAME[P.PROD_MODEL]['settings']} · refit on 5 folds",
-                        split=f"5-fold out-of-fold · {len(FR):,} city-days")
+        """y_true, probabilities and metadata for one model on the test days (chronological split)."""
         m = NB_BY_NAME[name]
         return dict(y=art.nb["y_test"], proba=m["proba"].astype(float), train_acc=m["train_acc"],
                     importance=m["importance"], family=m["family"], settings=m["settings"],
-                    split=f"80/20 hold-out · {art.nb['n_test']:,} test rows")
+                    split=f"trained before {CUTOFF:%d %b} ({art.nb['n_train']:,} rows) · tested on "
+                          f"{art.nb['n_test']:,} later rows")
 
     @st.cache_data(show_spinner=False)
     def _summary(name: str, version: str) -> dict:   # version: recompute when the models change
@@ -462,7 +475,7 @@ elif page == "Model Diagnostics":
 
     @st.cache_data(show_spinner=False)
     def _paired_gap(a: str, b: str, version: str, n_boot: int = 300) -> tuple[float, float, float]:
-        """Weighted-F1 difference a − b on the same hold-out rows, with a 95% paired-bootstrap interval."""
+        """Weighted-F1 difference a − b on the same test rows, with a 95% paired-bootstrap interval."""
         y = art.nb["y_test"]
         pa = np.asarray(P.CLASSES)[NB_BY_NAME[a]["proba"].argmax(1)]
         pb = np.asarray(P.CLASSES)[NB_BY_NAME[b]["proba"].argmax(1)]
@@ -485,18 +498,19 @@ elif page == "Model Diagnostics":
             return "Time"
         return "Weather"
 
-    names = list(art.notebook_board["Model"]) + [PROD]          # best weighted F1 first
+    names = list(art.notebook_board["Model"])                   # best weighted F1 first
     leader = art.notebook_board["Model"].iloc[0]
 
     # ---------- header
     html(f'''<div class="card hero">
     <h1>🧪 Model Diagnostics</h1>
-    <span class="chip info">{len(art.nb["models"])} NOTEBOOK MODELS + PRODUCTION</span>&nbsp;
-    <span class="chip">HOLD-OUT {art.nb["n_test"]:,} ROWS</span>&nbsp;
+    <span class="chip info">{len(art.nb["models"])} NOTEBOOK MODELS</span>&nbsp;
+    <span class="chip">TEST FROM {CUTOFF:%d %b} · {art.nb["n_test"]:,} ROWS</span>&nbsp;
     <span class="chip">{art.nb["n_features"]} FEATURES</span>
-    <div class="meta">Every model from <b>Data_Modelling.ipynb</b> scored on the same stratified 80/20 split
-    (random_state=42), plus the <b>production nowcast</b> scored out-of-fold. Pick a model, optionally a second to
-    compare, and every panel below follows.</div></div>''')
+    <div class="meta">Every model from <b>Data_Modelling.ipynb</b> trained on the city-days before
+    <b>{CUTOFF:%d %b %Y}</b> and scored on the later days it has never seen (chronological split). The production
+    nowcast is <b>{P.PROD_MODEL}</b> (★). Pick a model, optionally a second to compare, and every panel below
+    follows.</div></div>''')
     st.write("")
 
     # ---------- one control row scoping the whole page
@@ -506,7 +520,8 @@ elif page == "Model Diagnostics":
             html(f'<div class="sb-label" style="margin-top:0"><span><span class="dot" style="background:{SEL_COL}">'
                  f'</span>&nbsp; MODEL</span></div>')
             sel = st.selectbox("Model", names, index=0, key="diag_model", label_visibility="collapsed",
-                               format_func=lambda n: f"#{names.index(n) + 1}  {n}" if n != PROD else n)
+                               format_func=lambda n: f"#{names.index(n) + 1}  {n}"
+                               + ("  ★ production" if n == P.PROD_MODEL else ""))
         with c2:
             html(f'<div class="sb-label" style="margin-top:0"><span><span class="dot" style="background:{CMP_COL}">'
                  f'</span>&nbsp; COMPARE WITH</span></div>')
@@ -521,11 +536,7 @@ elif page == "Model Diagnostics":
     ALL = pd.DataFrame([dict(Model=n, **summary(n)) for n in names])
 
     # ---------- profile card with an automatic verdict
-    if sel == PROD:
-        verdict = ("chip info", "PRODUCTION",
-                   f"{P.PROD_MODEL} refit on 5 folds so every city-day is scored by a model that never saw it. "
-                   f"Not on the hold-out set, so it is not ranked against the notebook models.")
-    elif sel == leader:
+    if sel == leader:
         runner = art.notebook_board["Model"].iloc[1]
         d, lo, hi = _paired_gap(sel, runner, P.ARTIFACT_VERSION)
         verdict = (("chip ok", "BEST MODEL", f"Highest weighted F1, and ahead of {runner} by {d:+.3f} "
@@ -537,7 +548,7 @@ elif page == "Model Diagnostics":
         verdict = (("chip warn", "TIED WITH LEADER", f"{d:+.3f} weighted F1 vs {leader} (95% CI {lo:+.3f} to "
                     f"{hi:+.3f}): the gap is within noise.") if hi >= 0 else
                    ("chip", "BEHIND LEADER", f"{d:+.3f} weighted F1 vs {leader} (95% CI {lo:+.3f} to {hi:+.3f}): "
-                    f"clearly weaker on this hold-out."))
+                    f"clearly weaker on the unseen days."))
     rank = names.index(sel) + 1
     fam_col = P.FAMILY_COLORS.get(B["family"], SEL_COL)
     html(f'''<div class="card" style="padding:1rem 1.2rem;margin:.9rem 0 .9rem 0;border-left:4px solid {SEL_COL}">
@@ -547,26 +558,22 @@ elif page == "Model Diagnostics":
         <span class="dot" style="background:{fam_col}"></span>&nbsp;{B["family"]} &nbsp;·&nbsp; ⚙ {B["settings"]}
         &nbsp;·&nbsp; 🧪 {B["split"]}</div></div>
       <div style="text-align:right"><div class="mono" style="font-size:1.9rem;font-weight:800;color:{TEXT};line-height:1">
-        {"—" if sel == PROD else f"#{rank}"}<span style="font-size:.9rem;color:{MUTED}">{"" if sel == PROD else f" / {len(names) - 1}"}</span></div>
+        #{rank}<span style="font-size:.9rem;color:{MUTED}"> / {len(names)}</span></div>
         <div class="sec-sub" style="margin:.2rem 0 0 0">by weighted F1</div></div>
     </div>
     <div style="margin-top:.7rem;display:flex;gap:.6rem;align-items:center;flex-wrap:wrap">
       <span class="{verdict[0]}">{verdict[1]}</span><span style="color:{TEXT};font-size:.86rem">{verdict[2]}</span></div>
     {"" if not cmp_ else f'<div class="sec-sub" style="margin:.55rem 0 0 0"><span class="dot" style="background:{CMP_COL}"></span>&nbsp; compared with <b style="color:{TEXT}">{cmp_}</b> · {BC["split"]}</div>'}
     </div>''')
-    if cmp_ and (sel == PROD) != (cmp_ == PROD):
-        st.caption("ℹ️ Same features, different scoring: the production nowcast is scored out-of-fold on all "
-                   "city-days, the notebook models on one 20% hold-out, so small gaps are not meaningful.")
 
     # ---------- KPI tiles: value, delta vs compared model, and a meter showing where it sits among all models
     def kpi(col, key, note):
         lbl, fmt, up = METRICS[key]
-        pool_ = ALL if sel == PROD else ALL[ALL["Model"] != PROD]
-        v, vals = S[key], pool_[key].dropna()
+        v, vals = S[key], ALL[key].dropna()
         with col:
             if np.isnan(v):
                 body, meter = '<div class="big" style="font-size:1.7rem;color:#64748b">n/a</div>', ""
-                note = "not defined for out-of-fold scoring"
+                note = "not defined for this model"
             else:
                 body = f'<div class="big" style="font-size:1.7rem">{fmt.format(v)}</div>'
                 lo_, hi_ = vals.min(), vals.max()
@@ -825,12 +832,12 @@ elif page == "Model Diagnostics":
             with col:
                 html(f'''<div class="card" style="padding:.85rem 1rem"><div class="dlbl">{lbl}</div>
                 <div class="big" style="font-size:1.7rem">{f_.format(v)}</div>
-                <div class="sub" style="color:{MUTED};font-size:.8rem">previous reading {f_.format(bv)} ·
+                <div class="sub" style="color:{MUTED};font-size:.8rem">yesterday's class {f_.format(bv)} ·
                 {delta_html((v - bv) * 100, " pts", good_down=False, fmt="{:+.1f}")}</div></div>''')
         st.write("")
         with st.container(border=True):
             html(f'<div class="sec-title">Daily Accuracy, 7-day Rolling</div>'
-                 f'<div class="sec-sub">{P.PROD_MODEL} nowcast (out-of-fold) vs simply repeating the city\'s previous reading</div>')
+                 f'<div class="sec-sub">{P.PROD_MODEL} nowcast on unseen days vs simply repeating yesterday\'s AQI class</div>')
             fig = go.Figure()
             for name, colr in [("Nowcast", SEL_COL), ("Previous reading", REST_COL)]:
                 s_ = art.daily_acc[art.daily_acc["model"] == name].set_index("date")["accuracy"].rolling(7, 1).mean()
@@ -850,7 +857,12 @@ else:
     topbar("ST.TELEMETRY")
     region_cities = list(pool.index)
     day = FR[(FR["date"] == as_of) & (FR["city_name"].isin(region_cities))]
-    view = st.segmented_control("Layer", ["Nowcast", "Reported"], default="Nowcast") or "Nowcast"
+    if as_of < CUTOFF:   # training period: the model learned from these days, so no nowcast is shown
+        view = "Reported"
+        st.caption(f"ℹ️ {as_of:%d %b} is in the training period (before {CUTOFF:%d %b}), so only reported classes "
+                   f"are shown. Nowcasts start on {CUTOFF:%d %b}.")
+    else:
+        view = st.segmented_control("Layer", ["Nowcast", "Reported"], default="Nowcast") or "Nowcast"
     with st.container(border=True):
         html(f'''<div class="sec-title">🗺 Spatial Telemetry · {region}</div>
         <div class="sec-sub">{len(day)} cities · {view.lower()} class on {as_of:%d %b %Y} · hover a city for details</div>''')
@@ -889,7 +901,7 @@ else:
                        "wind_speed", "humidity", "Stagnation"]].rename(columns={
                 "city_name": "City", "observed": "AQI", "pred": "Nowcast", "pm2_5": "PM2.5", "pm10": "PM10",
                 "o3": "O₃", "no2": "NO₂", "so2": "SO₂", "co": "CO", "wind_speed": "Wind m/s", "humidity": "RH %"})
-            st.dataframe(tel.style.format(precision=1).background_gradient(
+            st.dataframe(tel.style.format(precision=1, na_rep="—").background_gradient(
                 subset=["Stagnation"], cmap="Blues", vmin=0, vmax=1),
                 use_container_width=True, hide_index=True)
 
