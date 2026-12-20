@@ -17,7 +17,14 @@ import streamlit as st
 from folium.plugins import Fullscreen, MousePosition
 from streamlit_folium import st_folium
 
+import importlib
+
 import pipeline as P
+
+# Streamlit reruns app.py after a redeploy but keeps imported modules in memory, so a stale
+# pipeline (with an older ARTIFACT_VERSION and older artifacts) could pair with a newer app.py.
+# Reloading keeps the two in step; it is cheap because the heavy libraries stay imported.
+P = importlib.reload(P)
 
 st.set_page_config(page_title="AeroPredict Asia", page_icon="🌏", layout="wide",
                    initial_sidebar_state="expanded")
