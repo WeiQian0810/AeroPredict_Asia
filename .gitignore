@@ -1,7 +1,5 @@
 __pycache__/
 *.pyc
 .cache/*
-!.cache/artifacts_*_v3.0.0.joblib
-!.cache/nowcast_*_nc1.0.0.joblib
-.cache/artifacts_17*
+!.cache/artifacts_*_v5.1.0.joblib
 .DS_Store

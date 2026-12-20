@@ -1,5 +1,5 @@
 """
-AeroPredict Asia - 1-Day Ahead AQI Predictive Intelligence (Streamlit data product)
+AeroPredict Asia - same-day AQI nowcast for 150 Asian cities (Streamlit data product)
 
 Run:
     pip install -r requirements.txt
@@ -84,6 +84,7 @@ div[data-testid="stSidebar"] .stButton button:hover {{ background:#7dd3fc; color
         font-family:'JetBrains Mono',monospace; color:#fff; white-space:nowrap; }}
 .up {{ color:#fb7185; }} .down {{ color:#34d399; }} .flat {{ color:{MUTED}; }}
 
+.dlbl {{ font-family:'JetBrains Mono',monospace; font-size:.68rem; letter-spacing:.1em; color:{MUTED}; font-weight:700; }}
 .sec-title {{ display:flex; align-items:center; gap:.6rem; font-size:1.15rem; font-weight:700; color:{TEXT}; }}
 .sec-sub {{ font-family:'JetBrains Mono',monospace; font-size:.74rem; color:{MUTED}; margin:.2rem 0 .7rem 0; }}
 
@@ -118,27 +119,6 @@ def label_pill(c: int) -> str:
     c = int(c)
     return (f'<span class="pill" style="background:{META[c]["color"]}22;color:{TEXT};'
             f'border:1px solid {META[c]["color"]}">{META[c]["label"]}</span>')
-
-
-def spark(values, color=ACCENT, w=120, h=34, last_dashed=False) -> str:
-    v = np.asarray([x for x in values if pd.notna(x)], dtype=float)
-    if len(v) < 2:
-        return ""
-    lo, hi = v.min(), v.max()
-    rng = hi - lo if hi > lo else 1.0
-    xs = np.linspace(2, w - 4, len(v))
-    ys = h - 4 - (v - lo) / rng * (h - 8)
-    pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in zip(xs, ys))
-    dash = ""
-    if last_dashed:
-        pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in zip(xs[:-1], ys[:-1]))
-        dash = (f'<line x1="{xs[-2]:.1f}" y1="{ys[-2]:.1f}" x2="{xs[-1]:.1f}" y2="{ys[-1]:.1f}" '
-                f'stroke="{color}" stroke-width="2" stroke-dasharray="3 3"/>')
-    return (f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}">'
-            f'<polyline fill="none" stroke="{color}" stroke-width="2" stroke-linejoin="round" '
-            f'stroke-linecap="round" points="{pts}"/>{dash}'
-            f'<circle cx="{xs[-1]:.1f}" cy="{ys[-1]:.1f}" r="3" fill="{color}" '
-            f'stroke="{CARD}" stroke-width="2"/></svg>')
 
 
 def delta_html(d: float, unit="", good_down=True, fmt="{:+.0f}") -> str:
@@ -190,12 +170,13 @@ def add_basemap(m: folium.Map, basemap: str):
 
 
 # ============================================================================ data / models
-@st.cache_resource(show_spinner="Training forecasting models on first launch (≈1 min, cached afterwards)…")
-def get_artifacts():
+@st.cache_resource(show_spinner="Training the models on first launch (several minutes, cached afterwards)…")
+def get_artifacts(version: str):
+    # keyed on the artifact version so a running server reloads when the models change
     return P.load_artifacts()
 
 
-art = get_artifacts()
+art = get_artifacts(P.ARTIFACT_VERSION)
 FR = art.frame
 DATES = sorted(FR["date"].dropna().unique())
 CITY_INFO = (FR.groupby("city_name")
@@ -203,722 +184,691 @@ CITY_INFO = (FR.groupby("city_name")
                   pop=("city_population", "first"), lat=("geo_lat", "first"),
                   lon=("geo_lon", "first"))
              .sort_values("pop", ascending=False))
-MODEL_NAMES = list(art.models.keys())
-PROD_MODEL = MODEL_NAMES[0]
-
-# ============================================================================ nowcast (unmonitored areas)
-NOWCAST_PAGE = "Nowcast · Unmonitored Areas"
-BAND_OPACITY = {"< 100 km": .62, "100–200 km": .52, "200–400 km": .40, "> 400 km": .30}
-
-
-@st.cache_resource(show_spinner="Training nowcast models on first launch (≈30 s, cached afterwards)…")
-def get_nowcast(_art):
-    return P.load_nowcast(_art)
+NOWCAST_PAGE = "Nowcast · Current AQI"
 
 
 def footer():
     html(f'''<div class="sec-sub" style="margin-top:1.5rem;text-align:center">
     AeroPredict Asia {P.ARTIFACT_VERSION} · WQD7003 Data Analytics · source: asia_air_pollution_cleaned.xlsx
-    ({art.meta["first_date"]:%d %b} – {art.meta["last_date"]:%d %b %Y}) · AQI scale 1–5 (OpenWeather) · forecasts and
-    nowcasts are model estimates, not official advisories</div>''')
+    ({art.meta["first_date"]:%d %b} – {art.meta["last_date"]:%d %b %Y}) · AQI scale 1–5 (OpenWeather) · nowcasts are
+    model estimates, not official advisories</div>''')
 
 
-def nc_band_accuracy(nc, band: str) -> float:
-    row = nc.by_distance.set_index("band")
-    return float(row.loc[band, "Nowcast"]) if band in row.index else float("nan")
+def topbar(tag):
+    html(f'''<div class="topbar"><div class="logo">🌏</div><div class="name">AeroPredict Asia</div>
+    <span class="chip">{tag}</span></div>''')
 
 
-def nc_map(grid, step, region_mon, offline, point, alert, key, height=600):
-    m = folium.Map(location=[region_mon["geo_lat"].mean(), region_mon["geo_lon"].mean()],
-                   zoom_start=5, tiles=None, control_scale=True, prefer_canvas=True)
-    add_basemap(m, "Dark Canvas")
-    h = step / 2
-    feats = []
-    for r in grid.itertuples():
-        c = int(r.pred)
-        feats.append({"type": "Feature", "geometry": {"type": "Polygon", "coordinates": [[
-            [r.geo_lon - h, r.geo_lat - h], [r.geo_lon + h, r.geo_lat - h], [r.geo_lon + h, r.geo_lat + h],
-            [r.geo_lon - h, r.geo_lat + h], [r.geo_lon - h, r.geo_lat - h]]]},
-            "properties": {"fill": META[c]["color"], "op": BAND_OPACITY.get(r.band, .2),
-                           "alert": bool(r.p_high >= alert),
-                           "est": f"Scale {c} · {META[c]['label']}", "phigh": f"{r.p_high:.0%}",
-                           "conf": f"{r.confidence:.0%}", "near": f"{r.nearest_city} · {r.nb_near_km:.0f} km",
-                           "rel": r.band}})
-    folium.GeoJson(
-        {"type": "FeatureCollection", "features": feats}, name="Nowcast surface",
-        style_function=lambda f: {"fillColor": f["properties"]["fill"], "fillOpacity": f["properties"]["op"],
-                                  "color": "#fb7185" if f["properties"]["alert"] else f["properties"]["fill"],
-                                  "weight": 1.2 if f["properties"]["alert"] else 0, "opacity": .9},
-        tooltip=folium.GeoJsonTooltip(
-            fields=["est", "phigh", "conf", "near", "rel"],
-            aliases=["Estimated now", "P(≥ Poor)", "Confidence", "Nearest monitor", "Reliability band"]),
-    ).add_to(m)
-    for _, r in region_mon.iterrows():
-        c = int(r["target_aqi_class"])
-        folium.CircleMarker([r["geo_lat"], r["geo_lon"]], radius=5, color="#ffffff", weight=1.5, fill=True,
-                            fill_color=META[c]["color"], fill_opacity=1,
-                            tooltip=f"<b>{r['city_name']}</b> (monitor)<br>Observed: Scale {c} "
-                                    f"({META[c]['label']}) · PM2.5 {r['pm2_5']:.1f} µg/m³").add_to(m)
-    for _, r in offline.iterrows():
-        c, a = int(r["pred"]), int(r["target_aqi_class"])
-        folium.CircleMarker([r["geo_lat"], r["geo_lon"]], radius=9, color="#facc15", weight=2.5,
-                            dash_array="4 3", fill=True, fill_color=META[c]["color"], fill_opacity=.9,
-                            tooltip=f"<b>{r['city_name']}</b> — monitor treated as OFFLINE<br>"
-                                    f"Estimated: Scale {c} ({META[c]['label']}) · P(≥Poor) {r['p_high']:.0%}"
-                                    f"<br>Actually observed: Scale {a}").add_to(m)
-    folium.Marker(point, tooltip="Selected location", icon=folium.DivIcon(
-        icon_size=(26, 26), icon_anchor=(13, 13),
-        html='<div style="width:22px;height:22px;border-radius:50%;border:3px solid #38bdf8;'
-             'background:rgba(56,189,248,.25);box-shadow:0 0 0 3px rgba(4,18,31,.7)"></div>')).add_to(m)
-    m.fit_bounds([[region_mon["geo_lat"].min() - 1.5, region_mon["geo_lon"].min() - 1.5],
-                  [region_mon["geo_lat"].max() + 1.5, region_mon["geo_lon"].max() + 1.5]])
+# ============================================================================ nowcast page
+BASEMAPS = ["Satellite Hybrid", "Dark Canvas", "Terrain"]
+
+
+def basemap_picker(key: str) -> str:
+    return st.segmented_control("Basemap", BASEMAPS, default=BASEMAPS[0], key=key,
+                                label_visibility="collapsed") or BASEMAPS[0]
+
+
+def nc_city_map(rows: pd.DataFrame, alert: float, labels: bool, cls_col="pred", height=540,
+                basemap="Satellite Hybrid"):
+    m = folium.Map(location=[rows["geo_lat"].mean(), rows["geo_lon"].mean()], zoom_start=5,
+                   tiles=None, control_scale=True, prefer_canvas=True)
+    add_basemap(m, basemap)
+    for _, r in rows.iterrows():
+        c, o = int(r["pred"]), int(r["observed"])
+        col = META[int(r[cls_col])]["color"]
+        hot = r["p_high"] >= alert
+        tip = (f"<b>{r['city_name']}</b>, {r['country_name']}<br>"
+               f"Nowcast: <b>Scale {c} ({META[c]['label']})</b> · conf {r['confidence']:.0%}<br>"
+               f"P(≥ Poor) {r['p_high']:.0%}{' · ⚠ ALERT' if hot else ''}<br>"
+               f"Reported: Scale {o} ({META[o]['label']})<br>"
+               f"{r['temp']:.1f} °C · RH {r['humidity']:.0f}% · wind {r['wind_speed'] * 3.6:.1f} km/h · {r['weather_main']}")
+        if hot:
+            folium.CircleMarker([r["geo_lat"], r["geo_lon"]], radius=13, color="#fb7185", weight=2,
+                                fill=False, dash_array="3 3").add_to(m)
+        folium.CircleMarker([r["geo_lat"], r["geo_lon"]], radius=7, color="#ffffff", weight=2, fill=True,
+                            fill_color=col, fill_opacity=1, tooltip=folium.Tooltip(tip)).add_to(m)
+        if labels:
+            folium.Marker([r["geo_lat"], r["geo_lon"]], icon=folium.DivIcon(
+                icon_size=(190, 26), icon_anchor=(-10, 30),
+                html=(f'<div style="display:inline-flex;align-items:center;gap:6px;background:rgba(15,23,42,.88);'
+                      f'border:1px solid #334155;border-radius:14px;padding:3px 9px;font:600 12px Inter,sans-serif;'
+                      f'color:#e2e8f0;white-space:nowrap">{r["city_name"]}<span style="background:{col};color:#fff;'
+                      f'border-radius:4px;padding:0 6px;font:700 11px JetBrains Mono,monospace">Scale {int(r[cls_col])}</span></div>'))).add_to(m)
+    m.fit_bounds([[rows["geo_lat"].min() - 2, rows["geo_lon"].min() - 2],
+                  [rows["geo_lat"].max() + 2, rows["geo_lon"].max() + 2]])
     Fullscreen(position="topright").add_to(m)
-    MousePosition(position="topleft", separator=" · ", num_digits=2, prefix="", empty_string="").add_to(m)
-    return st_folium(m, height=height, use_container_width=True, returned_objects=["last_clicked"], key=key)
+    return st_folium(m, height=height, use_container_width=True, returned_objects=[],
+                     key=f"ncmap::{basemap}::{cls_col}::{len(rows)}::{labels}")
 
 
-def render_nowcast(region, pool, date, offline_names, radius, alert):
-    nc = get_nowcast(art)
+def render_nowcast(region, cities, date, alert):
     date = pd.Timestamp(date)
-    mon = P.monitors_on(FR, date, exclude=offline_names)
-    region_mon = mon[mon["city_name"].isin(pool.index)]
-    if region_mon.empty:
-        st.warning("No monitors are reporting in this region on this date (or all are set offline).")
-        return
-    grid, step = P.nowcast_grid(nc, mon, region_mon, date, radius)
-    offline = P.simulate_outage(nc, FR, date, list(offline_names))
-    board = nc.board.set_index("Model")
-    ncm, nearm = board.iloc[0], board.loc["Nearest monitor's AQI"]
-
-    # ---------------------------------------------- header
-    html('''<div class="topbar"><div class="logo">🌏</div><div class="name">AeroPredict Asia</div>
-    <span class="chip">ST.NOWCAST</span></div>''')
-    html(f'''<div class="card hero">
-    <h1>📡 Same-Day AQI Nowcast: Coverage Where Monitors Are Absent</h1>
-    <span class="chip ok">● VALIDATED ON HELD-OUT CITIES</span>&nbsp; <span class="chip">SNAPSHOT {date:%d %b %Y}</span>
-    {f'&nbsp; <span class="chip warn">{len(offline_names)} MONITOR(S) SIMULATED OFFLINE</span>' if offline_names else ''}
-    <div class="meta">Estimates the <b>current</b> AQI class from <b>weather</b>, <b>location &amp; season</b> and
-    <b>same-day readings from nearby monitors</b> — never from the place's own sensor · Region: <b>{region}</b>
-    &nbsp;•&nbsp; <span class="g">{len(region_mon)} reporting monitors → {len(grid):,} estimated grid cells</span></div>
-    </div>''')
-    st.write("")
-
-    # ---------------------------------------------- KPIs
-    cell_km2 = (111.32 * step) ** 2 * np.cos(np.radians(grid["geo_lat"]))
-    area = float(cell_km2.sum())
-    gap_share = float(cell_km2[grid["nb_near_km"] > 50].sum() / area) if area else 0.0
-    alert_area = float(cell_km2[grid["p_high"] >= alert].sum() / area) if area else 0.0
-    rec = nc.alerts.dropna(subset=["threshold"]).set_index("threshold")
+    day = FR[FR["date"] == date]
+    sel = day[day["city_name"].isin(cities)].sort_values(["pred", "p_high"], ascending=False)
+    reg = day[day["city_name"].isin(CITY_INFO.index if region == "All Asia" else
+                                    CITY_INFO.index[CITY_INFO["region"] == region])]
+    board = art.board.set_index("Model")
+    ncm, base = board.iloc[0], board.iloc[1]
+    rec = art.alerts.set_index("threshold")
     at = rec.iloc[(rec.index - alert).to_series().abs().argsort().iloc[0]]
+
+    topbar("ST.NOWCAST")
+    html(f'''<div class="card hero">
+    <h1>📡 Same-Day AQI Nowcast for Dataset Cities</h1>
+    <span class="chip ok">● OUT-OF-FOLD ESTIMATES</span>&nbsp; <span class="chip">AS OF {date:%d %b %Y}</span>
+    <div class="meta">Estimates each city's <b>current</b> AQI class from its <b>weather, location, time and
+    yesterday's readings</b> (today's pollutant readings excluded) with the <b>Data_Modelling.ipynb {P.PROD_MODEL}</b>
+    · Region: <b>{region}</b>
+    &nbsp;•&nbsp; <span class="g">{len(reg)} cities reporting on this date</span></div></div>''')
+    st.write("")
+    if sel.empty:
+        st.warning("None of the selected cities has data on this date. Pick other cities or another date.")
+        return
+
+    reg_alert = int((reg["p_high"] >= alert).sum())
+    hits = int((sel["pred"] == sel["observed"]).sum())
     k1, k2, k3, k4 = st.columns(4)
     with k1:
-        html(f'''<div class="card kpi"><div><div class="lbl"><span>COVERAGE EXTENDED</span><span>▦</span></div>
-        <div class="big">{area / 1e6:.2f}M km²</div>
-        <div class="sub">{len(grid):,} cells of {step:.2f}° within {radius:.0f} km of a monitor</div></div>
-        <div class="foot"><span><span class="down">{gap_share:.0%}</span> of it has no monitor within 50 km</span></div></div>''')
+        w = sel["city_population"].astype(float)
+        pw = int(np.clip(np.rint(np.average(sel["pred"], weights=w)), 1, 5))
+        html(f'''<div class="card kpi"><div><div class="lbl"><span>CURRENT ESTIMATED SCALE</span>
+        <span class="chip info">{len(sel)} cities</span></div>
+        <div style="display:flex;align-items:center;justify-content:space-between">
+        <div class="big">Scale {pw}</div>{label_pill(pw)}</div>
+        <div class="sub">{META[pw]["advice"]} · population-weighted</div></div><div class="foot"></div></div>''')
     with k2:
-        html(f'''<div class="card kpi"><div><div class="lbl"><span>AREA UNDER HEALTH ALERT</span>
-        <span>{"⚠️" if alert_area > 0 else "◎"}</span></div>
-        <div class="big">{alert_area:.0%}</div>
-        <div class="sub">of covered area has P(≥ Poor) ≥ {alert:.0%}</div></div>
+        html(f'''<div class="card kpi"><div><div class="lbl"><span>CITIES UNDER HEALTH ALERT</span>
+        <span>{"⚠️" if reg_alert else "◎"}</span></div>
+        <div class="big">{reg_alert} <span style="font-size:1.1rem;color:{MUTED}">/ {len(reg)}</span></div>
+        <div class="sub">in {region} with P(≥ Poor) ≥ {alert:.0%}</div></div>
         <div class="foot"><span>catches {at["recall"]:.0%} of Poor+ days · {at["precision"]:.0%} precise</span></div></div>''')
     with k3:
-        html(f'''<div class="card kpi"><div><div class="lbl"><span>HELD-OUT CITY ACCURACY</span><span>✓</span></div>
+        html(f'''<div class="card kpi"><div><div class="lbl"><span>NOWCAST ACCURACY</span><span>✓</span></div>
         <div class="big">{ncm["Accuracy"]:.1%}</div>
-        <div class="sub">exact class on cities never seen in training ({P.NC_FOLDS}-fold, grouped by city)</div></div>
-        <div class="foot"><span>{delta_html((ncm["Accuracy"] - nearm["Accuracy"]) * 100, " pts", good_down=False, fmt="{:+.1f}")}
-        vs copying nearest monitor</span><span>±1 class {ncm["Within ±1 class"]:.0%}</span></div></div>''')
+        <div class="sub">exact class, {P.NC_FOLDS}-fold cross-validation on all {art.meta["n_rows"]:,} city-days</div></div>
+        <div class="foot"><span>{delta_html((ncm["Accuracy"] - base["Accuracy"]) * 100, " pts", good_down=False, fmt="{:+.1f}")}
+        vs city's previous reading</span><span>±1 class {ncm["Within ±1 class"]:.0%}</span></div></div>''')
     with k4:
-        if offline.empty:
-            html('''<div class="card kpi"><div><div class="lbl"><span>MONITOR OUTAGE TEST</span><span>⏻</span></div>
-            <div class="mid">No monitors offline</div>
-            <div class="sub">Pick stations under <b>Simulate monitor outage</b> in the sidebar to hide them and
-            check the nowcast against what they actually measured.</div></div><div class="foot"></div></div>''')
-        else:
-            hits = int((offline["pred"] == offline["target_aqi_class"]).sum())
-            near1 = float((abs(offline["pred"] - offline["target_aqi_class"]) <= 1).mean())
-            html(f'''<div class="card kpi"><div><div class="lbl"><span>MONITOR OUTAGE TEST</span><span>⏻</span></div>
-            <div class="big">{hits}/{len(offline)}</div>
-            <div class="sub">offline stations estimated in the exact class</div></div>
-            <div class="foot"><span>within ±1 class: {near1:.0%}</span></div></div>''')
+        html(f'''<div class="card kpi"><div><div class="lbl"><span>CHECK VS REPORTED</span><span>⊙</span></div>
+        <div class="big">{hits}/{len(sel)}</div>
+        <div class="sub">selected cities estimated in the exact reported class on {date:%d %b}</div></div>
+        <div class="foot"><span>within ±1 class: {(abs(sel["pred"] - sel["observed"]) <= 1).mean():.0%}</span></div></div>''')
     st.write("")
 
-    # ---------------------------------------------- selected point (default: riskiest cell away from monitors)
-    ctx = (region, str(date.date()))
-    if st.session_state.get("nc_ctx") != ctx or "nc_lat" not in st.session_state:
-        far = grid[grid["nb_near_km"] >= 50]
-        best = (far if not far.empty else grid).sort_values("p_high", ascending=False).iloc[0]
-        st.session_state.nc_lat, st.session_state.nc_lon = round(float(best.geo_lat), 3), round(float(best.geo_lon), 3)
-        st.session_state.nc_ctx = ctx
-
-    left, right = st.columns([1.45, 1], gap="medium")
+    left, right = st.columns([1.5, 1], gap="medium")
     with left:
         with st.container(border=True):
-            html(f'''<div class="sec-title">🛰 Nowcast Surface <span class="chip info">click map to inspect a location</span></div>
-            <div class="sec-sub">Cell colour = estimated class now · fainter = farther from a monitor (less reliable) ·
-            red outline = health alert · dots = reporting monitors · dashed yellow = simulated offline</div>''')
-            out = nc_map(grid, step, region_mon, offline, (st.session_state.nc_lat, st.session_state.nc_lon),
-                         alert, key=f"ncmap::{region}::{date:%Y%m%d}::{len(offline_names)}")
+            html('''<div class="sec-title">🛰 Current AQI by City <span class="chip info">nowcast</span></div>
+            <div class="sec-sub">Dot colour = estimated class now · dashed red ring = health alert · hover for weather and reported class</div>''')
+            nc_city_map(sel, alert, labels=len(sel) <= 15, basemap=basemap_picker("nc_basemap"))
             html(legend_html())
-            clicked = (out or {}).get("last_clicked")
-            if clicked:
-                pt = (round(clicked["lat"], 3), round((clicked["lng"] + 180) % 360 - 180, 3))
-                if pt != st.session_state.get("nc_last_click"):
-                    st.session_state.nc_last_click = pt
-                    st.session_state.nc_lat, st.session_state.nc_lon = pt
-                    st.rerun()
-
     with right:
+        with st.container(border=True, height=650):
+            html(f'''<div class="sec-title">📊 Nowcast Matrix <span class="chip info">Sorted by Risk</span></div>
+            <div class="sec-sub">Estimated now vs reported on {date:%d %b} · ✓/✗ = exact match</div>''')
+            rows = []
+            for _, r in sel.iterrows():
+                p_, o_ = int(r["pred"]), int(r["observed"])
+                hot = r["p_high"] >= alert
+                chk = (f'<span style="color:#34d399">✓ match</span>' if p_ == o_ else
+                       f'<span style="color:#fb7185">✗ off by {p_ - o_:+d}</span>')
+                rows.append(f'''<div class="mx-row {"hot" if hot else ""}">
+                <span class="dot" style="background:{META[p_]["color"]}"></span>
+                <div><div class="city">{r["city_name"]}{'<span class="risk">ALERT</span>' if hot else ''}</div>
+                <div class="conf">P(≥ Poor) {r["p_high"]:.0%} · {chk}</div></div>
+                <div><div class="h">NOWCAST</div>{pill(p_)}</div>
+                <div><div class="h">REPORTED</div>{pill(o_)}</div>
+                <div class="mono" style="text-align:right;font-size:.72rem;color:{MUTED}">{r["temp"]:.0f}°C<br>{r["humidity"]:.0f}%</div></div>''')
+            html("".join(rows))
+    st.write("")
+
+    a, b = st.columns([1, 1.1], gap="medium")
+    with a:
         with st.container(border=True):
-            html('<div class="sec-title">📍 Location Estimate &amp; Advisory</div>'
-                 '<div class="sec-sub">Click the map or type coordinates · adjust weather for a what-if or a local reading</div>')
-            c1, c2 = st.columns(2)
-            lat = c1.number_input("Latitude", -60.0, 80.0, step=0.1, format="%.3f", key="nc_lat")
-            lon = c2.number_input("Longitude", -180.0, 180.0, step=0.1, format="%.3f", key="nc_lon")
-            pt = pd.DataFrame({"geo_lat": [lat], "geo_lon": [lon]})
-            base = P.nowcast_points(nc, mon, pt, date).iloc[0]
-
-            with st.expander("Weather at this location (interpolated — edit to override)"):
-                kk = f"{lat:.3f}:{lon:.3f}:{date:%Y%m%d}"
-                fields = [("temp", "Temperature (°C)", 1), ("humidity", "Humidity (%)", 0),
-                          ("wind_speed", "Wind speed (m/s)", 1), ("wind_deg", "Wind from (°)", 0),
-                          ("pressure", "Pressure (hPa)", 0), ("clouds_all", "Cloud cover (%)", 0),
-                          ("rain_1h", "Rain, last hour (mm)", 1), ("visibility", "Visibility (m)", 0)]
-                ov, wc = {}, st.columns(2)
-                for j, (f, lbl, nd) in enumerate(fields):
-                    dflt = round(float(base[f]), nd)
-                    v = wc[j % 2].number_input(lbl, value=dflt, step=10.0 ** -nd if nd else 1.0,
-                                               format=f"%.{nd}f", key=f"ncw:{f}:{kk}")
-                    if round(v, nd) != dflt:
-                        ov[f] = v
-                wm_opts = P.WEATHER_MAIN
-                wm_base = base["weather_main"] if base["weather_main"] in wm_opts else "Clouds"
-                wm = st.selectbox("Condition", wm_opts, index=wm_opts.index(wm_base), key=f"ncw:wm:{kk}")
-                if wm != wm_base:
-                    ov["weather_main"] = wm
-                if ov:
-                    ov["has_rain"] = int(ov.get("rain_1h", base["rain_1h"]) > 0)
-            est = P.nowcast_points(nc, mon, pt, date, overrides=ov).iloc[0] if ov else base
-
-            c = int(est["pred"])
-            band = est["band"]
-            band_acc = nc_band_accuracy(nc, band)
-            is_alert = est["p_high"] >= alert
-            adv_cls = max(c, 4) if is_alert else c
-            html(f'''<div class="card" style="margin:.4rem 0 .6rem 0;height:auto">
-            <div class="kpi" style="min-height:0"><div class="lbl" style="margin-bottom:.2rem"><span>ESTIMATED AQI NOW · {lat:.2f}, {lon:.2f}</span>
-            <span class="chip {'ok' if band_acc >= .8 else 'warn' if band_acc >= .5 else ''}">{band} · {band_acc:.0%} acc.</span></div></div>
-            <div style="display:flex;align-items:center;justify-content:space-between">
-            <div class="big" style="font-size:2.1rem;font-weight:800;color:{TEXT}">Scale {c}</div>{label_pill(c)}</div>
-            <div class="sub" style="color:{MUTED};font-size:.82rem">Confidence {est["confidence"]:.0%} · P(≥ Poor) <b style="color:{TEXT}">{est["p_high"]:.0%}</b>
-            · nearest monitor {est["nearest_city"]} ({est["nb_near_km"]:.0f} km)
-            {' · <span class="chip info">custom weather</span>' if ov else ''}</div></div>''')
-            if is_alert:
-                html(f'''<div style="background:linear-gradient(90deg,rgba(225,29,72,.28),rgba(225,29,72,.08));
-                border:1px solid #9f1239;border-radius:10px;padding:.6rem .8rem;margin-bottom:.6rem;color:{TEXT};font-size:.85rem">
-                ⚠️ <b>Precautionary health alert</b> — P(≥ Poor) {est["p_high"]:.0%} ≥ trigger {alert:.0%}.
-                Advice below follows the <b>Poor</b> level or worse.</div>''')
-
+            html('<div class="sec-title">🩺 Same-Day Health Guidance</div>'
+                 '<div class="sec-sub">Pick a city · advice escalates to the Poor level when the alert triggers</div>')
+            city = st.selectbox("City", list(sel["city_name"]), label_visibility="collapsed", key="nc_city")
+            r = sel.set_index("city_name").loc[city]
+            c = int(r["pred"])
+            is_alert = r["p_high"] >= alert
+            adv = max(c, 4) if is_alert else c
+            html(f'''<div style="display:flex;align-items:center;justify-content:space-between;margin:.3rem 0">
+            <div style="font-size:1.6rem;font-weight:800;color:{TEXT}">Scale {c}</div>{label_pill(c)}</div>
+            <div class="sub" style="color:{MUTED};font-size:.82rem">Confidence {r["confidence"]:.0%} ·
+            P(≥ Poor) <b style="color:{TEXT}">{r["p_high"]:.0%}</b> · {r["weather_main"]}, {r["temp"]:.1f} °C</div>''')
             fig = go.Figure()
             for cc in P.CLASSES:
-                fig.add_bar(y=[""], x=[est[f"p{cc}"]], orientation="h", name=f"{cc} · {META[cc]['label']}",
+                fig.add_bar(y=[""], x=[r[f"p{cc}"]], orientation="h", name=f"{cc} · {META[cc]['label']}",
                             marker_color=META[cc]["color"], marker_line=dict(color=CARD, width=2),
                             hovertemplate=f"Scale {cc} ({META[cc]['label']}): " + "%{x:.1%}<extra></extra>")
             fig.update_layout(barmode="stack", showlegend=False)
             fig.update_xaxes(range=[0, 1], showticklabels=False, showgrid=False)
             fig.update_yaxes(showticklabels=False)
             st.plotly_chart(plotly_base(fig, 54), use_container_width=True, config=PLOTLY_CFG)
-
-            rows = "".join(
+            if is_alert:
+                html(f'''<div style="background:linear-gradient(90deg,rgba(225,29,72,.28),rgba(225,29,72,.08));
+                border:1px solid #9f1239;border-radius:10px;padding:.6rem .8rem;margin-bottom:.4rem;color:{TEXT};font-size:.85rem">
+                ⚠️ <b>Precautionary health alert</b> — P(≥ Poor) {r["p_high"]:.0%} ≥ trigger {alert:.0%}.</div>''')
+            html("".join(
                 f'<div class="mx-row" style="grid-template-columns:1fr 2fr;padding:.45rem .4rem">'
                 f'<div class="h" style="font-size:.66rem">{g.upper()}</div>'
-                f'<div style="font-size:.84rem;color:{TEXT}">{a}</div></div>'
-                for g, a in P.HEALTH_ADVICE[adv_cls].items())
-            html(f'<div class="sec-sub" style="margin:.2rem 0 .1rem 0">SAME-DAY GUIDANCE · {META[adv_cls]["label"].upper()}</div>{rows}')
-
-            dk, ix = P.neighbour_query([lat], [lon], mon, k=3)
-            ev = " ".join(f'<span class="chip">{mon.iloc[i]["city_name"]} {d:.0f} km</span> {pill(mon.iloc[i]["target_aqi_class"])}'
-                          for d, i in zip(dk[0], ix[0]))
-            html(f'<div class="sec-sub" style="margin-top:.7rem">NEAREST REPORTING MONITORS<br>{ev}</div>')
-
-    # ---------------------------------------------- outage table
-    if not offline.empty:
-        with st.container(border=True):
-            html('<div class="sec-title">⏻ Simulated Monitor Outage — estimate vs what the monitor measured</div>'
-                 '<div class="sec-sub">Each offline station is estimated by models that never trained on it, '
-                 'from its weather plus the remaining network</div>')
-            t = offline[["city_name", "country_name", "target_aqi_class", "pred", "confidence", "p_high",
-                         "nearest_city", "nb_near_km"]].rename(columns={
-                "city_name": "Station", "country_name": "Country", "target_aqi_class": "Observed",
-                "pred": "Estimated", "confidence": "Confidence", "p_high": "P(≥ Poor)",
-                "nearest_city": "Nearest remaining monitor", "nb_near_km": "Distance (km)"})
-            t.insert(4, "Result", np.where(t["Observed"] == t["Estimated"], "✓ exact",
-                                           np.where(abs(t["Observed"] - t["Estimated"]) == 1, "≈ ±1", "✗ off")))
-            st.dataframe(t.style.format({"Confidence": "{:.0%}", "P(≥ Poor)": "{:.0%}", "Distance (km)": "{:.0f}"}),
-                         use_container_width=True, hide_index=True)
-    st.write("")
-
-    # ---------------------------------------------- reliability
-    a, b = st.columns(2, gap="medium")
-    with a:
-        with st.container(border=True):
-            html('<div class="sec-title">📏 Reliability by Distance to a Monitor</div>'
-                 '<div class="sec-sub">Exact-class accuracy on held-out cities · the nowcast leans on weather as monitors get farther away</div>')
-            bd = nc.by_distance
-            fig = go.Figure()
-            for name, col in [("Nowcast", ACCENT), ("Nearest monitor", "#94a3b8"), ("Weather only", "#a78bfa")]:
-                fig.add_bar(x=bd["band"], y=bd[name], name=name, marker_color=col,
-                            marker_line=dict(color=CARD, width=1.5),
-                            customdata=bd["n"], hovertemplate=name + " · %{x}: %{y:.1%} (n=%{customdata:,})<extra></extra>")
-            fig.update_layout(barmode="group", bargap=.25)
-            fig.update_yaxes(tickformat=".0%", range=[0, 1])
-            st.plotly_chart(plotly_base(fig, 320), use_container_width=True, config=PLOTLY_CFG)
+                f'<div style="font-size:.84rem;color:{TEXT}">{t}</div></div>'
+                for g, t in P.HEALTH_ADVICE[adv].items()))
     with b:
         with st.container(border=True):
             html('<div class="sec-title">🚨 Health-Alert Trigger Trade-off</div>'
-                 '<div class="sec-sub">Lower trigger = more Poor+ days caught, more false alarms · ◆ = copying the nearest monitor</div>')
+                 '<div class="sec-sub">Lower trigger = more Poor+ days caught, more false alarms (all city-days, out-of-fold)</div>')
             fig = go.Figure()
             fig.add_scatter(x=rec.index, y=rec["recall"], name="Poor+ days caught (recall)", mode="lines+markers",
                             line=dict(color="#fb7185", width=2), hovertemplate="trigger %{x:.2f}: %{y:.1%}<extra></extra>")
             fig.add_scatter(x=rec.index, y=rec["precision"], name="Alerts that were right (precision)",
                             mode="lines+markers", line=dict(color=ACCENT, width=2),
                             hovertemplate="trigger %{x:.2f}: %{y:.1%}<extra></extra>")
-            ref = nc.alerts[nc.alerts["threshold"].isna()].iloc[0]
-            for val, col in [(ref["recall"], "#fb7185"), (ref["precision"], ACCENT)]:
-                fig.add_scatter(x=[0.72], y=[val], mode="markers", marker=dict(symbol="diamond", size=10, color=col),
-                                showlegend=False, hovertemplate="nearest monitor: %{y:.1%}<extra></extra>")
             fig.add_vline(x=alert, line=dict(color=TEXT, dash="dot", width=1))
             fig.update_yaxes(tickformat=".0%", range=[.5, 1])
             fig.update_xaxes(title="Trigger: P(≥ Poor)")
-            st.plotly_chart(plotly_base(fig, 320), use_container_width=True, config=PLOTLY_CFG)
+            st.plotly_chart(plotly_base(fig, 380), use_container_width=True, config=PLOTLY_CFG)
 
-    with st.expander("Nowcast leaderboard (held-out cities) and what drives the estimate"):
-        x1, x2 = st.columns([1.3, 1])
-        x1.dataframe(nc.board.style.format({c: "{:.3f}" for c in nc.board.columns if c != "Model"})
-                     .highlight_max(subset=["Accuracy", "Weighted F1", "Macro F1"], color="#0c4a6e"),
-                     use_container_width=True, hide_index=True)
-        imp = nc.importance.head(12).iloc[::-1]
-        fig = go.Figure(go.Bar(x=imp["gain"], y=imp["label"], orientation="h", marker_color=ACCENT,
-                               hovertemplate="%{y}: %{x:.1%}<extra></extra>"))
-        fig.update_xaxes(tickformat=".0%")
-        x2.plotly_chart(plotly_base(fig, 340), use_container_width=True, config=PLOTLY_CFG)
     with st.expander("Method & limitations"):
         st.markdown(f"""
-* **Inputs:** weather (temperature, humidity, pressure, wind, cloud, rain, visibility, condition), elevation proxy,
-  latitude/longitude, season, and the same day's AQI/PM2.5 at the {P.NC_K} nearest *other* monitors with their distances.
-  The location's own pollutant readings and history are never used.
-* **Validation:** {P.NC_FOLDS}-fold cross-validation grouped by city, so every score comes from cities the model never saw.
-  Offline-station estimates use the fold model that excluded that station.
-* **Distance-aware blend:** beyond {P.NC_BLEND[0]:.0f} km the estimate shifts toward a weather-only model, fully by {P.NC_BLEND[1]:.0f} km,
-  because distant monitors stop being informative.
-* **Limitations:** grid-cell weather is interpolated from stations; feeding a gridded weather product (e.g. a numerical
-  weather model) would make off-network estimates truly independent. Observations are one snapshot per day (≈19–23 UTC), so
-  the model cannot represent the daily cycle. Cells over open sea are shown but not meaningful. Estimates support, and do
-  not replace, official advisories.
+* **Model:** the **{P.PROD_MODEL}** from `Data_Modelling.ipynb` (best weighted F1 of its 14 models) with the
+  same features: weather, location, time (cyclical hour and month), label-encoded categoricals and the city's
+  **previous-day readings** (yesterday's AQI class, PM2.5, PM10, CO, NO₂, O₃, SO₂). Today's pollutant readings are
+  excluded, so the estimate does not depend on the reading it replaces.
+* **Honest estimates:** {P.NC_FOLDS}-fold cross-validation over all city-days; each estimate shown comes from the
+  fold model that did not train on that row. (The tuned model scores 100% on its own training rows.)
+* **Missing history:** when a city has no reading from exactly one day earlier ({(~FR["has_lag"]).sum()} of
+  {len(FR):,} city-days), lag features are set to -1 and flagged, and estimates are less reliable.
+* **Scope:** only the {art.meta["n_cities"]} cities in the dataset. The model knows each city's location and
+  identity, so it does not apply to places outside the dataset.
+* **Limitations:** one snapshot per city per day (≈19–23 UTC), so the daily cycle is not modelled. The reported
+  classes come from OpenWeather. Estimates support, and do not replace, official advisories.
 """)
 
 
 # ============================================================================ sidebar
 with st.sidebar:
     html('<div class="sb-title">☷&nbsp; PARAMETERS &amp; CONFIG</div>')
-    page = st.radio("Navigation", ["Overview & Forecast", NOWCAST_PAGE, "Model Diagnostics",
-                                   "Spatial Telemetry"], label_visibility="collapsed")
+    page = st.radio("Navigation", [NOWCAST_PAGE, "Model Diagnostics", "Spatial Telemetry"],
+                    label_visibility="collapsed")
 
     html('<div class="sb-label">TARGET REGION</div>')
     region_opts = list(P.REGIONS.keys()) + ["All Asia"]
     region = st.selectbox("Target region", region_opts, label_visibility="collapsed")
     pool = CITY_INFO if region == "All Asia" else CITY_INFO[CITY_INFO["region"] == region]
 
-    if page == NOWCAST_PAGE:
-        html('<div class="sb-label">OBSERVATION SNAPSHOT</div>')
-        nc_date = st.select_slider("Snapshot date", options=DATES, value=DATES[-1], key="nc_date",
-                                   format_func=lambda d: pd.Timestamp(d).strftime("%d %b %Y"))
-        html('<div class="sb-label">SIMULATE MONITOR OUTAGE</div>')
-        nc_offline = st.multiselect("Treat as offline", list(pool.index), key=f"nc_offline::{region}",
-                                    label_visibility="collapsed", max_selections=12,
-                                    placeholder="Hide stations to test the nowcast…")
-        html('<div class="sb-label">COVERAGE RADIUS</div>')
-        nc_radius = st.slider("Estimate up to this far from a monitor (km)", 50, 600, 250, 25)
-        html('<div class="sb-label">HEALTH-ALERT TRIGGER</div>')
-        nc_alert = st.slider("Alert when P(≥ Poor) is at least", 0.10, 0.70, P.NC_ALERT_DEFAULT, 0.05)
-        html(f'''<div class="sb-card">
-        <div class="row"><span class="k">Inputs</span><span>Weather · place · network</span></div>
-        <div class="row"><span class="k">Horizon</span><span style="color:#34d399">Now (same day)</span></div>
-        </div>''')
+    html('<div class="sb-label">CITIES</div>')
+    nc_default = [c for c in P.DEFAULT_STATIONS.get(region, []) if c in pool.index] or list(pool.index[:8])
+    cities = st.multiselect("Cities", list(pool.index), default=nc_default, key=f"nc_cities::{region}",
+                            label_visibility="collapsed", max_selections=20)
 
+    html('<div class="sb-label">AS-OF DATE</div>')
+    as_of = pd.Timestamp(st.select_slider("Nowcast date", options=DATES, value=DATES[-1], key="nc_date",
+                                          format_func=lambda d: pd.Timestamp(d).strftime("%d %b %Y")))
+    html('<div class="sb-label">HEALTH-ALERT TRIGGER</div>')
+    alert = st.slider("Alert when P(≥ Poor) is at least", 0.10, 0.70, P.NC_ALERT_DEFAULT, 0.05)
+    if page == "Spatial Telemetry":
+        lookback = st.slider("Lookback (days)", 7, 30, 14)
+    html(f'''<div class="sb-card">
+    <div class="row"><span class="k">Model</span><span>{P.PROD_MODEL} (notebook)</span></div>
+    <div class="row"><span class="k">Inputs</span><span>Weather · place · time · lags</span></div>
+    <div class="row"><span class="k">Horizon</span><span style="color:#34d399">Now (same day)</span></div>
+    </div>''')
+
+# ============================================================================ PAGE: NOWCAST
 if page == NOWCAST_PAGE:
-    render_nowcast(region, pool, nc_date, tuple(nc_offline), nc_radius, nc_alert)
-    footer()
-    st.stop()
-
-with st.sidebar:
-    default_st = [c for c in P.DEFAULT_STATIONS.get(region, []) if c in pool.index] or \
-        list(pool.index[:6])
-
-    html('<div class="sb-label">OBSERVATION STATIONS</div>')
-    stations = st.multiselect("Stations", list(pool.index), default=default_st,
-                              key=f"stations::{region}", label_visibility="collapsed",
-                              max_selections=12)
-
-    html('<div class="sb-label">PRODUCTION MODEL <span class="badge-active">● Active</span></div>')
-    model_name = st.selectbox("Model", MODEL_NAMES, index=0, label_visibility="collapsed")
-    lb_row = art.leaderboard.set_index("Model").loc[model_name]
-    html(f'''<div class="sb-card">
-    <div class="row"><span>✓ Locked &amp; Deployed</span><span class="mono" style="color:{ACCENT}">{P.ARTIFACT_VERSION}</span></div>
-    <div class="row"><span class="k">Backtest accuracy</span><span class="mono">{lb_row["Accuracy"]:.1%}</span></div>
-    <div class="row"><span class="k">Weighted F1</span><span class="mono">{lb_row["Weighted F1"]:.3f}</span></div>
-    </div>''')
-
-    html('<div class="sb-label">TRAINING WINDOW &amp; TARGET</div>')
-    as_of = st.select_slider("Forecast issued on (data as-of)", options=DATES, value=DATES[-1],
-                             format_func=lambda d: pd.Timestamp(d).strftime("%d %b %Y"))
-    lookback = st.slider("Lookback (days)", 7, 30, 14)
-    html(f'''<div class="sb-card">
-    <div class="row"><span class="k">Lookback</span><span>Past {lookback} Days</span></div>
-    <div class="row"><span class="k">Target Horizon</span><span style="color:#34d399">Tomorrow (T+24h)</span></div>
-    </div>''')
-    st.write("")
-    run = st.button("▷  Run Inference / Predict", use_container_width=True)
-
-params = dict(region=region, stations=tuple(stations), model=model_name,
-              as_of=pd.Timestamp(as_of), lookback=lookback)
-if "committed" not in st.session_state or run:
-    st.session_state.committed = params
-    st.session_state.ran_at = dt.datetime.now()
-    if run:
-        st.toast(f"Inference complete for {len(stations)} station(s) · {model_name}", icon="✅")
-C = st.session_state.committed
-stale = C != params
-
-# ============================================================================ inference
-res = P.run_inference(art, C["model"], list(C["stations"]), C["as_of"])
-target_day = C["as_of"] + pd.Timedelta(days=1)
-win_start = C["as_of"] - pd.Timedelta(days=C["lookback"] - 1)
-hist = FR[(FR["city_name"].isin(C["stations"])) & (FR["date"].between(win_start, C["as_of"]))]
-
-mins_ago = int((dt.datetime.now() - st.session_state.ran_at).total_seconds() // 60)
-oos = C["as_of"] >= art.meta["cutoff"]
-
-# ============================================================================ header
-html(f'''<div class="topbar"><div class="logo">🌏</div><div class="name">AeroPredict Asia</div>
-<span class="chip">ST.INFERENCE</span>
-{'<span class="chip warn">⚠ PARAMETERS CHANGED — PRESS RUN INFERENCE</span>' if stale else ''}
-</div>''')
-
-sync_chip = ('<span class="chip ok">● BACKTEST · OUT-OF-SAMPLE</span>' if oos else
-             '<span class="chip warn">● IN-SAMPLE · TRAINING PERIOD</span>')
-html(f'''<div class="card hero">
-<h1>🛰️ AeroPredict Asia: 1-Day Ahead AQI Predictive Intelligence</h1>
-{sync_chip}&nbsp; <span class="chip">ISSUED {C["as_of"]:%d %b %Y} → VALID {target_day:%d %b %Y}</span>
-<div class="meta">Production ML Model: <b>{C["model"]}</b> &nbsp;•&nbsp; Target Window:
-<span class="g">24h Ahead (T+1)</span> &nbsp;•&nbsp; Coverage: <b>{art.meta["n_cities"]} cities · {art.meta["n_rows"]:,} obs</b>
-&nbsp;•&nbsp; <span class="c">Inference executed {"just now" if mins_ago == 0 else f"{mins_ago} min ago"}</span></div>
-</div>''')
-st.write("")
-
-if res.empty:
-    st.warning("No observations for the selected stations on this date. Pick other stations or another date.")
-    st.stop()
-
-# ---------------------------------------------------------------- helpers on results
-w = res["city_population"].astype(float)
-daily_mean = hist.groupby("date")["target_aqi_class"].mean()
-daily_wmean = hist.groupby("date").apply(
-    lambda g: np.average(g["target_aqi_class"], weights=g["city_population"]), include_groups=False)
-
-
-# ============================================================================ map builder
-def build_map(points: pd.DataFrame, basemap: str, cls_col: str, overlay=True, labels=True,
-              height=520):
-    m = folium.Map(location=[points["geo_lat"].mean(), points["geo_lon"].mean()], zoom_start=5,
-                   tiles=None, control_scale=True, prefer_canvas=True)
-    add_basemap(m, basemap)
-
-    for _, r in points.iterrows():
-        c = int(r[cls_col])
-        col = META[c]["color"]
-        tip = (f"<b>{r['city_name']}</b>, {r['country_name']}<br>"
-               f"Today: Scale {int(r['aqi_today'])} ({META[int(r['aqi_today'])]['label']})<br>"
-               + (f"T+1: <b>Scale {int(r['pred'])} ({META[int(r['pred'])]['label']})</b> · "
-                  f"conf {r['confidence']:.0%}<br>Est. PM2.5 {r['pm25_pred']:.1f} µg/m³<br>"
-                  if "pred" in r else "")
-               + f"PM2.5 today {r['pm2_5']:.1f} µg/m³ · Wind {r['wind_speed'] * 3.6:.1f} km/h · RH {r['humidity']:.0f}%")
-        if overlay and "pm25_pred" in r:
-            folium.Circle([r["geo_lat"], r["geo_lon"]], radius=25000 + float(r["pm25_pred"]) * 2500,
-                          color=col, weight=1, fill=True, fill_color=col, fill_opacity=.18,
-                          opacity=.5).add_to(m)
-        folium.CircleMarker([r["geo_lat"], r["geo_lon"]], radius=7 if labels else 6, color="#ffffff",
-                            weight=2, fill=True, fill_color=col, fill_opacity=1,
-                            tooltip=folium.Tooltip(tip)).add_to(m)
-        if labels:
-            folium.Marker([r["geo_lat"], r["geo_lon"]], icon=folium.DivIcon(
-                icon_size=(190, 26), icon_anchor=(-10, 30),
-                html=(f'<div style="display:inline-flex;align-items:center;gap:6px;background:rgba(15,23,42,.88);'
-                      f'border:1px solid #334155;border-radius:14px;padding:3px 9px;font:600 12px Inter,sans-serif;'
-                      f'color:#e2e8f0;white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,.4)">'
-                      f'<span style="width:8px;height:8px;border-radius:50%;background:{col}"></span>'
-                      f'{r["city_name"]}<span style="background:{col};color:#fff;border-radius:4px;'
-                      f'padding:0 6px;font:700 11px JetBrains Mono,monospace">Scale {c}</span></div>'))).add_to(m)
-    sw = [points["geo_lat"].min() - 2, points["geo_lon"].min() - 2]
-    ne = [points["geo_lat"].max() + 2, points["geo_lon"].max() + 2]
-    m.fit_bounds([sw, ne])
-    Fullscreen(position="topright").add_to(m)
-    MousePosition(position="topleft", separator=" · ", num_digits=2, prefix="", empty_string="").add_to(m)
-    return st_folium(m, height=height, use_container_width=True, returned_objects=[],
-                     key=f"map::{basemap}::{cls_col}::{len(points)}")
-
-
-# ============================================================================ PAGE: OVERVIEW
-if page == "Overview & Forecast":
-    # ------------------------------------------------ KPI row
-    reg_pred = int(np.clip(np.rint(np.average(res["expected"], weights=w)), 1, 5))
-    reg_today = int(np.clip(np.rint(np.average(res["aqi_today"], weights=w)), 1, 5))
-    reg_conf = np.average(res["confidence"], weights=w)
-    top = res.iloc[0]
-    mean_exp = res["expected"].mean()
-    mean_today = res["aqi_today"].mean()
-    mean_cls = int(np.clip(np.rint(mean_exp), 1, 5))
-    stag = [(P.stagnation(r), r) for _, r in res.iterrows()]
-    (stag_title, stag_tag, stag_idx), stag_row = max(stag, key=lambda t: t[0][2])
-    top_hist = hist[hist["city_name"] == top["city_name"]].sort_values("date")
-    pm_chg = (top["pm25_pred"] / max(top["pm2_5"], .1) - 1) * 100
-
-    k1, k2, k3, k4 = st.columns(4)
-    with k1:
-        html(f'''<div class="card kpi"><div>
-        <div class="lbl"><span>TOMORROW'S PREDICTED<br>SCALE</span>
-        <span class="chip info">Conf. {reg_conf:.1%}</span></div>
-        <div style="display:flex;align-items:center;justify-content:space-between">
-        <div class="big">Scale {reg_pred}</div>{label_pill(reg_pred)}</div>
-        <div class="sub">{META[reg_pred]["advice"]} · population-weighted</div></div>
-        <div class="foot"><div>{delta_html(reg_pred - reg_today)} vs today</div>
-        {spark(list(daily_wmean.values) + [np.average(res["expected"], weights=w)], META[reg_pred]["color"], last_dashed=True)}</div>
-        </div>''')
-    with k2:
-        tp = int(top["pred"])
-        html(f'''<div class="card kpi"><div>
-        <div class="lbl"><span>HIGHEST RISK NODE (T+1)</span><span>{"⚠️" if tp >= 4 else "◎"}</span></div>
-        <div class="mid">{top["city_name"]} &nbsp;{pill(tp)}</div>
-        <div class="sub mono">Est. PM2.5: <span style="color:{TEXT}">{top["pm25_pred"]:.1f} µg/m³</span>
-        &nbsp;·&nbsp; conf {top["confidence"]:.0%}</div>
-        <div class="sub">{top["country_name"]} · {META[tp]["label"]} air expected</div></div>
-        <div class="foot"><div>{delta_html(pm_chg, "%", fmt="{:+.0f}")} PM2.5</div>
-        {spark(list(top_hist["pm2_5"]) + [top["pm25_pred"]], META[tp]["color"], last_dashed=True)}</div>
-        </div>''')
-    with k3:
-        html(f'''<div class="card kpi"><div>
-        <div class="lbl"><span>REGIONAL AVERAGE 24H</span><span>✺</span></div>
-        <div style="display:flex;align-items:center;justify-content:space-between">
-        <div class="big">Scale {mean_exp:.1f}</div>{label_pill(mean_cls)}</div>
-        <div class="sub">Mean expected class over {len(res)} station{"s" if len(res) != 1 else ""}</div></div>
-        <div class="foot"><div>{delta_html(mean_exp - mean_today, fmt="{:+.1f}")} regional</div>
-        {spark(list(daily_mean.values) + [mean_exp], ACCENT, last_dashed=True)}</div>
-        </div>''')
-    with k4:
-        html(f'''<div class="card kpi"><div>
-        <div class="lbl"><span>DISPERSION STAGNATION<br>FACTOR</span><span>≋</span></div>
-        <div class="mid" style="font-size:1.05rem">{stag_title}</div>
-        <div class="sub mono" style="color:{ACCENT}">{stag_row["city_name"]} · Index {stag_idx:.2f} · RH {stag_row["humidity"]:.0f}%</div>
-        </div>
-        <div class="foot"><span>Wind: {stag_row["wind_speed"] * 3.6:.1f} km/h {stag_row["wind_compass"]}</span>
-        <span class="chip">{stag_tag}</span></div>
-        </div>''')
-    st.write("")
-
-    # ------------------------------------------------ map + matrix
-    left, right = st.columns([1.5, 1], gap="medium")
-    with left:
-        with st.container(border=True):
-            html(f'''<div class="sec-title">🛰 Pan-Asia Geospatial AQI Telemetry <span class="chip info">streamlit-folium</span></div>
-            <div class="sec-sub">Basemap · T+24h predictive dispersion overlay (halo radius ∝ forecast PM2.5)</div>''')
-            basemap = st.segmented_control("Basemap", ["Satellite Hybrid", "Dark Canvas", "Terrain"],
-                                           default="Satellite Hybrid", label_visibility="collapsed") \
-                or "Satellite Hybrid"
-            build_map(res, basemap, "pred")
-            html(legend_html())
-
-    with right:
-        with st.container(border=True, height=668):
-            html(f'''<div class="sec-title">📊 T+24h Predictive Matrix <span class="chip info">Sorted by Risk</span></div>
-            <div class="sec-sub">Today → forecast for {target_day:%d %b} · ✓/✗ = check against observed (backtest)</div>''')
-            rows = []
-            for _, r in res.iterrows():
-                p_, t_ = int(r["pred"]), int(r["aqi_today"])
-                d_ = p_ - t_
-                arrow = (f'<span class="up">↑ +{d_}</span>' if d_ > 0 else
-                         f'<span class="down">↓ {d_}</span>' if d_ < 0 else '<span class="flat">— 0</span>')
-                if pd.notna(r["actual_next"]):
-                    a_ = int(r["actual_next"])
-                    chk = (f'<span style="color:#34d399">✓ obs {a_}</span>' if a_ == p_ else
-                           f'<span style="color:#fb7185">✗ obs {a_}</span>')
-                else:
-                    chk = '<span class="flat">obs pending</span>'
-                rows.append(f'''<div class="mx-row {"hot" if p_ >= 4 else ""}">
-                <span class="dot" style="background:{META[p_]["color"]}"></span>
-                <div><div class="city">{r["city_name"]}{'<span class="risk">HIGH RISK</span>' if p_ >= 4 else ''}</div>
-                <div class="conf">conf {r["confidence"]:.0%} · {chk}</div></div>
-                <div><div class="h">CURRENT</div>{pill(t_)}</div>
-                <div><div class="h">PREDICTED</div>{pill(p_)}</div>
-                <div class="mono" style="text-align:right">{arrow}</div></div>''')
-            html("".join(rows))
-
-    st.write("")
-    # ------------------------------------------------ probability + history
-    a, b = st.columns([1, 1.25], gap="medium")
-    with a:
-        with st.container(border=True):
-            html('''<div class="sec-title">🎯 Forecast Probability Distribution</div>
-            <div class="sec-sub">P(class) for tomorrow per station — wider dominant band = higher confidence</div>''')
-            r2 = res.iloc[::-1]
-            fig = go.Figure()
-            for c in P.CLASSES:
-                fig.add_bar(y=r2["city_name"], x=r2[f"p{c}"], orientation="h",
-                            name=f"{c} · {META[c]['label']}", marker_color=META[c]["color"],
-                            marker_line=dict(color=CARD, width=2),
-                            hovertemplate="%{y}<br>Scale " + str(c) + f" ({META[c]['label']}): " +
-                                          "%{x:.1%}<extra></extra>")
-            fig.update_layout(barmode="stack", bargap=.35, legend_traceorder="normal")
-            fig.update_xaxes(tickformat=".0%", range=[0, 1])
-            st.plotly_chart(plotly_base(fig, 300 + 18 * len(res)), use_container_width=True,
-                            config=PLOTLY_CFG)
-    with b:
-        with st.container(border=True):
-            html(f'''<div class="sec-title">🗓 Lookback Window & T+1 Forecast</div>
-            <div class="sec-sub">Observed AQI class, past {C["lookback"]} days → forecast column (★)</div>''')
-            piv = hist.pivot_table(index="city_name", columns="date", values="target_aqi_class")
-            piv = piv.reindex(res["city_name"])
-            piv[target_day] = res.set_index("city_name")["pred"]
-            xlab = [f"{d:%d %b}" for d in piv.columns[:-1]] + [f"★ {target_day:%d %b}"]
-            cs = []
-            for i, c in enumerate(P.CLASSES):
-                cs += [[i / 5, META[c]["color"]], [(i + 1) / 5, META[c]["color"]]]
-            fig = go.Figure(go.Heatmap(
-                z=piv.values, x=xlab, y=piv.index, zmin=.5, zmax=5.5, colorscale=cs, showscale=False,
-                xgap=2, ygap=2, text=piv.values, texttemplate="%{text:.0f}",
-                textfont=dict(color="#ffffff", size=11),
-                hovertemplate="%{y} · %{x}<br>Scale %{z:.0f}<extra></extra>"))
-            fig.update_yaxes(autorange="reversed")
-            st.plotly_chart(plotly_base(fig, 300 + 18 * len(res)), use_container_width=True,
-                            config=PLOTLY_CFG)
-
-    with st.expander("Data table — forecast for selected stations"):
-        out = res[["city_name", "country_name", "aqi_today", "pred", "confidence", "expected",
-                   "pm2_5", "pm25_pred", "actual_next", "wind_speed", "humidity"]].rename(columns={
-            "city_name": "City", "country_name": "Country", "aqi_today": "Today (class)",
-            "pred": "T+1 predicted", "confidence": "Confidence", "expected": "Expected class",
-            "pm2_5": "PM2.5 today", "pm25_pred": "PM2.5 T+1 (est.)", "actual_next": "T+1 observed",
-            "wind_speed": "Wind (m/s)", "humidity": "RH (%)"})
-        st.dataframe(out.style.format({"Confidence": "{:.1%}", "Expected class": "{:.2f}",
-                                       "PM2.5 today": "{:.1f}", "PM2.5 T+1 (est.)": "{:.1f}",
-                                       "T+1 observed": "{:.0f}", "Wind (m/s)": "{:.1f}"}),
-                     use_container_width=True, hide_index=True)
-        st.download_button("Download forecast CSV", out.to_csv(index=False).encode(),
-                           file_name=f"aeropredict_T+1_{target_day:%Y%m%d}.csv", mime="text/csv")
+    render_nowcast(region, cities, as_of, alert)
 
 # ============================================================================ PAGE: DIAGNOSTICS
 elif page == "Model Diagnostics":
-    lb = art.leaderboard.set_index("Model")
-    prod, pers = lb.loc[C["model"]], lb.loc["Persistence baseline (tomorrow = today)"]
-    meta = art.meta
-    html(f'''<div class="sec-sub">Chronological backtest · train {meta["first_date"]:%d %b} – {meta["cutoff"] - pd.Timedelta(days=1):%d %b %Y}
-    ({meta["n_train"]:,} city-days) · test {meta["cutoff"]:%d %b} – {meta["last_date"]:%d %b %Y} ({meta["n_test"]:,} city-days) ·
-    persistence-prior weight α = {meta["alpha"]:.1f} chosen on a {P.VAL_DAYS}-day validation window inside training</div>''')
+    from sklearn.metrics import (confusion_matrix, f1_score, precision_recall_curve,
+                                 precision_recall_fscore_support, roc_curve)
 
-    c1, c2, c3, c4 = st.columns(4)
-    for col, lbl, val, sub in [
-        (c1, "BACKTEST ACCURACY", f"{prod['Accuracy']:.1%}", f"{(prod['Accuracy'] - pers['Accuracy']) * 100:+.1f} pts vs persistence"),
-        (c2, "WEIGHTED F1", f"{prod['Weighted F1']:.3f}", f"persistence {pers['Weighted F1']:.3f}"),
-        (c3, "WITHIN ±1 CLASS", f"{prod['Within ±1 class']:.1%}", "ordinal near-miss tolerance"),
-        (c4, "PM2.5 T+1 MAE", f"{art.pm25_mae:.1f} µg/m³", "XGBoost regressor (log-target)"),
-    ]:
-        with col:
-            html(f'''<div class="card kpi" style="min-height:130px"><div class="lbl">{lbl}</div>
-            <div class="big" style="font-size:2rem">{val}</div><div class="sub">{sub}</div></div>''')
+    topbar("ST.DIAGNOSTICS")
+    PROD = f"Production nowcast · {P.PROD_MODEL} (5-fold OOF)"
+    NB_BY_NAME = {m["name"]: m for m in art.nb["models"]}
+    # emphasis palette (validated on the card surface): selected / compared / every other model
+    SEL_COL, CMP_COL, REST_COL = "#338ced", "#e24d8b", "#64748b"
+    # feature-group palette: reference categorical slots 1-4, dark steps (validated, adjacent pairs)
+    GROUPS = {"Yesterday's readings": "#338ced", "Weather": "#e76624", "Location": "#00a888", "Time": "#d28e05"}
+    METRICS = {  # key -> (short label, format, higher is better)
+        "Weighted F1": ("Weighted F1", "{:.3f}", True),
+        "Test Accuracy": ("Accuracy", "{:.1%}", True),
+        "ROC AUC (macro OvR)": ("ROC AUC", "{:.3f}", True),
+        "PR AUC (macro)": ("PR AUC", "{:.3f}", True),
+        "High-risk recall (≥4)": ("Poor+ recall", "{:.1%}", True),
+        "Gap (pts)": ("Train–test gap", "{:.1f} pts", False),
+    }
+
+    def bundle(name: str) -> dict:
+        """y_true, probabilities and metadata for one model (hold-out set, or out-of-fold for production)."""
+        if name == PROD:
+            return dict(y=FR["observed"].to_numpy(), proba=FR[[f"p{c}" for c in P.CLASSES]].to_numpy(),
+                        train_acc=None, importance=art.importance, family="Production",
+                        settings=f"{NB_BY_NAME[P.PROD_MODEL]['settings']} · refit on 5 folds",
+                        split=f"5-fold out-of-fold · {len(FR):,} city-days")
+        m = NB_BY_NAME[name]
+        return dict(y=art.nb["y_test"], proba=m["proba"].astype(float), train_acc=m["train_acc"],
+                    importance=m["importance"], family=m["family"], settings=m["settings"],
+                    split=f"80/20 hold-out · {art.nb['n_test']:,} test rows")
+
+    @st.cache_data(show_spinner=False)
+    def _summary(name: str, version: str) -> dict:   # version: recompute when the models change
+        b = bundle(name)
+        return P.summarise(b["y"], b["proba"], b["train_acc"])
+
+    def summary(name: str) -> dict:
+        return _summary(name, P.ARTIFACT_VERSION)
+
+    @st.cache_data(show_spinner=False)
+    def _paired_gap(a: str, b: str, version: str, n_boot: int = 300) -> tuple[float, float, float]:
+        """Weighted-F1 difference a − b on the same hold-out rows, with a 95% paired-bootstrap interval."""
+        y = art.nb["y_test"]
+        pa = np.asarray(P.CLASSES)[NB_BY_NAME[a]["proba"].argmax(1)]
+        pb = np.asarray(P.CLASSES)[NB_BY_NAME[b]["proba"].argmax(1)]
+        rng = np.random.default_rng(42)
+        diffs = []
+        for _ in range(n_boot):
+            i = rng.integers(0, len(y), len(y))
+            diffs.append(f1_score(y[i], pa[i], average="weighted") - f1_score(y[i], pb[i], average="weighted"))
+        lo, hi = np.percentile(diffs, [2.5, 97.5])
+        return (f1_score(y, pa, average="weighted") - f1_score(y, pb, average="weighted"), float(lo), float(hi))
+
+    def feature_group(f: str) -> str:
+        if f.endswith("_lag1") or f == "lag_missing":
+            return "Yesterday's readings"
+        if f in ("country_code", "country_name", "city_name", "city_population", "country_population",
+                 "geo_lat", "geo_lon", "geonames_feature_code"):
+            return "Location"
+        if f in ("day", "day_of_week", "season", "is_weekend", "is_daytime", "hour_sin", "hour_cos",
+                 "month_sin", "month_cos", "hour", "month"):
+            return "Time"
+        return "Weather"
+
+    names = list(art.notebook_board["Model"]) + [PROD]          # best weighted F1 first
+    leader = art.notebook_board["Model"].iloc[0]
+
+    # ---------- header
+    html(f'''<div class="card hero">
+    <h1>🧪 Model Diagnostics</h1>
+    <span class="chip info">{len(art.nb["models"])} NOTEBOOK MODELS + PRODUCTION</span>&nbsp;
+    <span class="chip">HOLD-OUT {art.nb["n_test"]:,} ROWS</span>&nbsp;
+    <span class="chip">{art.nb["n_features"]} FEATURES</span>
+    <div class="meta">Every model from <b>Data_Modelling.ipynb</b> scored on the same stratified 80/20 split
+    (random_state=42), plus the <b>production nowcast</b> scored out-of-fold. Pick a model, optionally a second to
+    compare, and every panel below follows.</div></div>''')
     st.write("")
 
+    # ---------- one control row scoping the whole page
     with st.container(border=True):
-        html('<div class="sec-title">🏁 T+1 Model Leaderboard (out-of-sample)</div>'
-             '<div class="sec-sub">Train accuracy shown to expose overfitting · persistence is the bar to beat</div>')
-        st.dataframe(art.leaderboard.style.format({c: "{:.3f}" for c in art.leaderboard.columns if c != "Model"})
-                     .highlight_max(subset=["Accuracy", "Weighted F1", "Macro F1"], color="#0c4a6e"),
-                     use_container_width=True, hide_index=True)
+        c1, c2, c3 = st.columns([1.25, 1.25, 1], gap="medium")
+        with c1:
+            html(f'<div class="sb-label" style="margin-top:0"><span><span class="dot" style="background:{SEL_COL}">'
+                 f'</span>&nbsp; MODEL</span></div>')
+            sel = st.selectbox("Model", names, index=0, key="diag_model", label_visibility="collapsed",
+                               format_func=lambda n: f"#{names.index(n) + 1}  {n}" if n != PROD else n)
+        with c2:
+            html(f'<div class="sb-label" style="margin-top:0"><span><span class="dot" style="background:{CMP_COL}">'
+                 f'</span>&nbsp; COMPARE WITH</span></div>')
+            cmp_ = st.selectbox("Compare with", [None] + [n for n in names if n != sel], index=0, key="diag_cmp",
+                                label_visibility="collapsed", format_func=lambda n: "— none —" if n is None else n)
+        with c3:
+            html('<div class="sb-label" style="margin-top:0">RANK MODELS BY</div>')
+            metric = st.selectbox("Rank by", list(METRICS), index=0, key="diag_metric",
+                                  label_visibility="collapsed", format_func=lambda k: METRICS[k][0])
+    B, S = bundle(sel), summary(sel)
+    BC, SC = (bundle(cmp_), summary(cmp_)) if cmp_ else (None, None)
+    ALL = pd.DataFrame([dict(Model=n, **summary(n)) for n in names])
 
-    a, b = st.columns(2, gap="medium")
-    with a:
+    # ---------- profile card with an automatic verdict
+    if sel == PROD:
+        verdict = ("chip info", "PRODUCTION",
+                   f"{P.PROD_MODEL} refit on 5 folds so every city-day is scored by a model that never saw it. "
+                   f"Not on the hold-out set, so it is not ranked against the notebook models.")
+    elif sel == leader:
+        runner = art.notebook_board["Model"].iloc[1]
+        d, lo, hi = _paired_gap(sel, runner, P.ARTIFACT_VERSION)
+        verdict = (("chip ok", "BEST MODEL", f"Highest weighted F1, and ahead of {runner} by {d:+.3f} "
+                    f"(95% CI {lo:+.3f} to {hi:+.3f}): a clear lead.") if lo > 0 else
+                   ("chip warn", "TOP · TIED", f"Highest weighted F1, but only {d:+.3f} ahead of {runner} "
+                    f"(95% CI {lo:+.3f} to {hi:+.3f}): statistically a tie."))
+    else:
+        d, lo, hi = _paired_gap(sel, leader, P.ARTIFACT_VERSION)
+        verdict = (("chip warn", "TIED WITH LEADER", f"{d:+.3f} weighted F1 vs {leader} (95% CI {lo:+.3f} to "
+                    f"{hi:+.3f}): the gap is within noise.") if hi >= 0 else
+                   ("chip", "BEHIND LEADER", f"{d:+.3f} weighted F1 vs {leader} (95% CI {lo:+.3f} to {hi:+.3f}): "
+                    f"clearly weaker on this hold-out."))
+    rank = names.index(sel) + 1
+    fam_col = P.FAMILY_COLORS.get(B["family"], SEL_COL)
+    html(f'''<div class="card" style="padding:1rem 1.2rem;margin:.9rem 0 .9rem 0;border-left:4px solid {SEL_COL}">
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:1rem;flex-wrap:wrap">
+      <div><div style="font-size:1.45rem;font-weight:800;color:{TEXT}">{sel}</div>
+      <div class="sec-sub" style="margin:.35rem 0 0 0">
+        <span class="dot" style="background:{fam_col}"></span>&nbsp;{B["family"]} &nbsp;·&nbsp; ⚙ {B["settings"]}
+        &nbsp;·&nbsp; 🧪 {B["split"]}</div></div>
+      <div style="text-align:right"><div class="mono" style="font-size:1.9rem;font-weight:800;color:{TEXT};line-height:1">
+        {"—" if sel == PROD else f"#{rank}"}<span style="font-size:.9rem;color:{MUTED}">{"" if sel == PROD else f" / {len(names) - 1}"}</span></div>
+        <div class="sec-sub" style="margin:.2rem 0 0 0">by weighted F1</div></div>
+    </div>
+    <div style="margin-top:.7rem;display:flex;gap:.6rem;align-items:center;flex-wrap:wrap">
+      <span class="{verdict[0]}">{verdict[1]}</span><span style="color:{TEXT};font-size:.86rem">{verdict[2]}</span></div>
+    {"" if not cmp_ else f'<div class="sec-sub" style="margin:.55rem 0 0 0"><span class="dot" style="background:{CMP_COL}"></span>&nbsp; compared with <b style="color:{TEXT}">{cmp_}</b> · {BC["split"]}</div>'}
+    </div>''')
+    if cmp_ and (sel == PROD) != (cmp_ == PROD):
+        st.caption("ℹ️ Same features, different scoring: the production nowcast is scored out-of-fold on all "
+                   "city-days, the notebook models on one 20% hold-out, so small gaps are not meaningful.")
+
+    # ---------- KPI tiles: value, delta vs compared model, and a meter showing where it sits among all models
+    def kpi(col, key, note):
+        lbl, fmt, up = METRICS[key]
+        pool_ = ALL if sel == PROD else ALL[ALL["Model"] != PROD]
+        v, vals = S[key], pool_[key].dropna()
+        with col:
+            if np.isnan(v):
+                body, meter = '<div class="big" style="font-size:1.7rem;color:#64748b">n/a</div>', ""
+                note = "not defined for out-of-fold scoring"
+            else:
+                body = f'<div class="big" style="font-size:1.7rem">{fmt.format(v)}</div>'
+                lo_, hi_ = vals.min(), vals.max()
+                pos = 0.5 if hi_ == lo_ else (v - lo_) / (hi_ - lo_)
+                pos = pos if up else 1 - pos
+                better = int((vals > v).sum() if up else (vals < v).sum()) + 1
+                meter = (f'<div style="height:4px;background:#1f2a3c;border-radius:4px;margin:.55rem 0 .3rem 0">'
+                         f'<div style="width:{max(pos, .03):.0%};height:4px;background:{SEL_COL};border-radius:4px"></div></div>'
+                         f'<div class="mono" style="font-size:.66rem;color:{MUTED}">rank {better} of {len(vals)} '
+                         f'· {"higher" if up else "lower"} is better</div>')
+                if cmp_ and not np.isnan(SC[key]):
+                    pts = key in ("Test Accuracy", "High-risk recall (≥4)")
+                    d = (v - SC[key]) * (100 if pts else 1)
+                    note = (delta_html(d, " pts" if pts else "", good_down=not up,
+                                       fmt="{:+.1f}" if (pts or key == "Gap (pts)") else "{:+.3f}")
+                            + f' <span style="color:{MUTED}">vs compared</span>')
+            html(f'''<div class="card" style="padding:.85rem 1rem"><div class="dlbl">{lbl.upper()}</div>
+            {body}<div class="sub" style="color:{MUTED};font-size:.78rem;min-height:1.2rem">{note}</div>{meter}</div>''')
+
+    k = st.columns(6)
+    for col, (key, note) in zip(k, [("Weighted F1", f"macro F1 {S['Macro F1']:.3f}"),
+                                    ("Test Accuracy", f"±1 class {S['Within ±1 class']:.1%}"),
+                                    ("ROC AUC (macro OvR)", "ranking quality"),
+                                    ("PR AUC (macro)", "precision–recall"),
+                                    ("High-risk recall (≥4)", "Poor+ days caught"),
+                                    ("Gap (pts)", "overfitting gauge")]):
+        kpi(col, key, note)
+    st.write("")
+
+    labels = [f"{c} {META[c]['label']}" for c in P.CLASSES]
+
+    def emph(n):
+        return SEL_COL if n == sel else CMP_COL if n == cmp_ else REST_COL
+
+    t_lb, t_err, t_drv, t_cur, t_prod = st.tabs(["🏁 Leaderboard", "🧮 Errors", "🔍 Drivers",
+                                                 "📉 Curves & alerts", "📡 Production vs baseline"])
+
+    # ---------- TAB: leaderboard
+    with t_lb:
+        a, b = st.columns([1.15, 1], gap="medium")
+        lbl, fmt, up = METRICS[metric]
+        with a:
+            with st.container(border=True):
+                html(f'<div class="sec-title">Ranked by {lbl}</div>'
+                     f'<div class="sec-sub">{"higher" if up else "lower"} is better · selected and compared models highlighted</div>')
+                lb = ALL.dropna(subset=[metric]).sort_values(metric, ascending=not up)
+                vals = lb[metric]
+                txt = [fmt.format(v) if n in (sel, cmp_) else "" for n, v in zip(lb["Model"], vals)]
+                fig = go.Figure(go.Bar(x=vals, y=lb["Model"], orientation="h", marker_color=[emph(n) for n in lb["Model"]],
+                                       marker_line=dict(color=CARD, width=2), text=txt, textposition="outside",
+                                       textfont=dict(color=TEXT), cliponaxis=False,
+                                       hovertemplate="%{y}: " + ("%{x:.1f} pts" if metric == "Gap (pts)" else "%{x:.3f}")
+                                       + "<extra></extra>"))
+                fig.update_yaxes(autorange="reversed", tickfont=dict(size=11))
+                if metric != "Gap (pts)":
+                    fig.update_xaxes(range=[max(0.0, float(vals.min()) - .04), min(1.0, float(vals.max()) + .03)],
+                                     tickformat=".0%" if "%" in fmt else ".2f")
+                fig.update_layout(barcornerradius=4, bargap=.45)
+                st.plotly_chart(plotly_base(fig, 30 * len(lb) + 40), use_container_width=True, config=PLOTLY_CFG)
+        with b:
+            with st.container(border=True):
+                html('<div class="sec-title">Accuracy vs Overfitting</div>'
+                     '<div class="sec-sub">top-left is best: high test accuracy, small train–test gap</div>')
+                sc = ALL.dropna(subset=["Gap (pts)"])
+                fig = go.Figure()
+                rest = sc[~sc["Model"].isin([sel, cmp_])]
+                fig.add_scatter(x=rest["Gap (pts)"], y=rest["Test Accuracy"], mode="markers", name="Other models",
+                                marker=dict(size=10, color=REST_COL, line=dict(color=CARD, width=2)),
+                                customdata=rest["Model"],
+                                hovertemplate="%{customdata}<br>gap %{x:.1f} pts · accuracy %{y:.1%}<extra></extra>")
+                for n, colr in [(sel, SEL_COL), (cmp_, CMP_COL)]:
+                    r = sc[sc["Model"] == n]
+                    if n and not r.empty:
+                        fig.add_scatter(x=r["Gap (pts)"], y=r["Test Accuracy"], mode="markers+text", name=n,
+                                        text=[n], textposition="top center", textfont=dict(color=TEXT, size=11),
+                                        marker=dict(size=15, color=colr, line=dict(color=CARD, width=2)),
+                                        hovertemplate=n + "<br>gap %{x:.1f} pts · accuracy %{y:.1%}<extra></extra>")
+                fig.update_xaxes(title="Train–test gap (pts) → more overfit", rangemode="tozero")
+                fig.update_yaxes(title="Test accuracy", tickformat=".0%")
+                fig.update_layout(showlegend=False)
+                st.plotly_chart(plotly_base(fig, 30 * len(names) + 40), use_container_width=True, config=PLOTLY_CFG)
+        with st.expander("Full results table"):
+            tbl = ALL.sort_values("Weighted F1", ascending=False)
+            num = [c for c in tbl.columns if c != "Model"]
+            st.dataframe(tbl.style.format({c: ("{:.1f}" if c == "Gap (pts)" else "{:.3f}") for c in num}, na_rep="—")
+                         .apply(lambda r: [f"background-color:{'#12345a' if r['Model'] == sel else '#4a1d34' if r['Model'] == cmp_ else ''}"] * len(r), axis=1),
+                         use_container_width=True, hide_index=True)
+
+    # ---------- TAB: errors
+    def confusion_fig(bb, colr):
+        pred = np.asarray(P.CLASSES)[bb["proba"].argmax(1)]
+        cm = confusion_matrix(bb["y"], pred, labels=P.CLASSES)
+        cmn = cm / cm.sum(1, keepdims=True)
+        fig = go.Figure(go.Heatmap(
+            z=cmn, x=labels, y=labels, colorscale=[[0, "#0f1a2e"], [1, colr]], zmin=0, zmax=1, xgap=2, ygap=2,
+            customdata=cm, text=[[f"{v:.0%}" for v in rr] for rr in cmn], texttemplate="%{text}",
+            textfont=dict(color=TEXT, size=12), showscale=False,
+            hovertemplate="Reported %{y}<br>Predicted %{x}<br>%{z:.1%} of row (n=%{customdata})<extra></extra>"))
+        fig.update_yaxes(autorange="reversed", title="Reported")
+        fig.update_xaxes(title="Predicted")
+        return plotly_base(fig, 380)
+
+    def per_class(bb):
+        pred = np.asarray(P.CLASSES)[bb["proba"].argmax(1)]
+        p, r, f, n = precision_recall_fscore_support(bb["y"], pred, labels=P.CLASSES, zero_division=0)
+        return pd.DataFrame({"Class": labels, "Precision": p, "Recall": r, "F1": f, "Support": n})
+
+    with t_err:
+        pairs = [(sel, B, SEL_COL)] + ([(cmp_, BC, CMP_COL)] if cmp_ else [])
+        cols = st.columns(len(pairs), gap="medium")
+        for col, (n, bb, colr) in zip(cols, pairs):
+            with col:
+                with st.container(border=True):
+                    html(f'<div class="sec-title"><span class="dot" style="background:{colr}"></span>{n}</div>'
+                         '<div class="sec-sub">confusion matrix · share of each reported class (rows sum to 100%) · '
+                         'diagonal = correct</div>')
+                    st.plotly_chart(confusion_fig(bb, colr), use_container_width=True, config=PLOTLY_CFG)
         with st.container(border=True):
-            diag_model = st.selectbox("Confusion matrix for", MODEL_NAMES,
-                                      index=MODEL_NAMES.index(C["model"]))
-            cm = art.confusion[diag_model]
-            cmn = cm / cm.sum(1, keepdims=True)
-            labels = [f"{c} {META[c]['label']}" for c in P.CLASSES]
-            fig = go.Figure(go.Heatmap(
-                z=cmn, x=labels, y=labels, colorscale=[[0, "#0f1a2e"], [1, "#0284c7"]], zmin=0, zmax=1,
-                xgap=2, ygap=2, customdata=cm, text=[[f"{v:.0%}<br>{n}" for v, n in zip(rr, nn)]
-                                                    for rr, nn in zip(cmn, cm)],
-                texttemplate="%{text}", textfont=dict(color=TEXT, size=11),
-                hovertemplate="Actual %{y}<br>Predicted %{x}<br>%{z:.1%} (n=%{customdata})<extra></extra>",
-                colorbar=dict(tickformat=".0%", thickness=10)))
-            fig.update_yaxes(autorange="reversed", title="Actual (T+1)")
-            fig.update_xaxes(title="Predicted")
-            st.plotly_chart(plotly_base(fig, 400), use_container_width=True, config=PLOTLY_CFG)
-    with b:
+            html('<div class="sec-title">Per-Class Recall</div>'
+                 '<div class="sec-sub">share of each AQI class the model labels correctly · the Poor and Very Poor '
+                 'classes matter most for health alerts</div>')
+            fig = go.Figure()
+            for n, bb, colr in pairs:
+                pc = per_class(bb)
+                fig.add_bar(x=pc["Class"], y=pc["Recall"], name=n, marker_color=colr,
+                            marker_line=dict(color=CARD, width=2), text=[f"{v:.0%}" for v in pc["Recall"]],
+                            textposition="outside", textfont=dict(color=TEXT, size=11), cliponaxis=False,
+                            hovertemplate="%{x}: recall %{y:.1%}<extra>" + n + "</extra>")
+            fig.update_layout(barmode="group", barcornerradius=4, bargap=.3 if cmp_ else .55, bargroupgap=.08,
+                              showlegend=bool(cmp_))
+            fig.update_yaxes(range=[0, 1.1], tickformat=".0%")
+            st.plotly_chart(plotly_base(fig, 300), use_container_width=True, config=PLOTLY_CFG)
+            st.dataframe(per_class(B).style.format({"Precision": "{:.3f}", "Recall": "{:.3f}", "F1": "{:.3f}",
+                                                    "Support": "{:,}"}),
+                         use_container_width=True, hide_index=True)
+
+    # ---------- TAB: drivers
+    with t_drv:
         with st.container(border=True):
-            html('<div class="sec-title">🔍 Feature Importance (XGBoost total gain)</div>'
-                 '<div class="sec-sub">Top 15 drivers of tomorrow\'s AQI class</div>')
-            imp = art.importance.head(15).iloc[::-1]
-            fig = go.Figure(go.Bar(x=imp["gain"], y=imp["label"], orientation="h", marker_color=ACCENT,
+            html('<div class="sec-title">What the Model Relies On</div>'
+                 '<div class="sec-sub">share of total importance by feature group</div>')
+            fig = go.Figure()
+            rows_ = [(sel, B)] + ([(cmp_, BC)] if cmp_ else [])
+            for g, colr in GROUPS.items():
+                xs = []
+                for n, bb in rows_:
+                    imp_ = bb["importance"]
+                    xs.append(float(imp_.loc[imp_["feature"].map(feature_group) == g, "gain"].sum()
+                                    / max(imp_["gain"].sum(), 1e-12)))
+                fig.add_bar(y=[n for n, _ in rows_], x=xs, name=g, orientation="h", marker_color=colr,
+                            marker_line=dict(color=CARD, width=2), text=[f"{g} {v:.0%}" if v >= .12 else "" for v in xs],
+                            textposition="inside", insidetextanchor="middle", textfont=dict(color="#ffffff", size=12),
+                            hovertemplate=g + ": %{x:.1%}<extra>%{y}</extra>")
+            fig.update_layout(barmode="stack", bargap=.35, legend=dict(traceorder="normal"))
+            fig.update_xaxes(range=[0, 1], tickformat=".0%")
+            fig.update_yaxes(autorange="reversed")
+            st.plotly_chart(plotly_base(fig, 90 + 60 * len(rows_)), use_container_width=True, config=PLOTLY_CFG)
+        with st.container(border=True):
+            kind = ("mean |coefficient|, strongest level for categoricals" if B["family"] == "Logistic Regression"
+                    else "gain, normalised" if B["family"] in ("LightGBM", "XGBoost", "Production")
+                    else "mean impurity decrease")
+            html(f'<div class="sec-title">Top 15 Features</div>'
+                 f'<div class="sec-sub">{sel} · {kind} · bar colour = feature group</div>')
+            imp = B["importance"].head(15).iloc[::-1]
+            fig = go.Figure(go.Bar(x=imp["gain"], y=imp["label"], orientation="h", name=sel,
+                                   marker_color=[GROUPS[feature_group(f)] for f in imp["feature"]],
                                    marker_line=dict(color=CARD, width=2),
-                                   hovertemplate="%{y}: %{x:.1%}<extra></extra>"))
+                                   customdata=[feature_group(f) for f in imp["feature"]],
+                                   hovertemplate="%{y} (%{customdata}): %{x:.1%}<extra>" + sel + "</extra>"))
+            if cmp_:
+                ci = BC["importance"].set_index("feature")["gain"].reindex(imp["feature"]).fillna(0)
+                fig.add_scatter(x=ci.values, y=imp["label"], mode="markers", name=f"{cmp_}",
+                                marker=dict(symbol="line-ns", size=16, line=dict(color=CMP_COL, width=3)),
+                                hovertemplate="%{y}: %{x:.1%}<extra>" + cmp_ + "</extra>")
+            fig.update_layout(barcornerradius=4, bargap=.3, showlegend=bool(cmp_))
             fig.update_xaxes(tickformat=".0%")
-            st.plotly_chart(plotly_base(fig, 400), use_container_width=True, config=PLOTLY_CFG)
+            st.plotly_chart(plotly_base(fig, 470), use_container_width=True, config=PLOTLY_CFG)
+            html('<div class="legend">' + "".join(f'<span><span class="dot" style="background:{c}"></span>&nbsp;{g}</span>'
+                                                  for g, c in GROUPS.items())
+                 + (f'<span><span style="color:{CMP_COL};font-weight:800">|</span>&nbsp;{cmp_}</span>' if cmp_ else "")
+                 + "</div>")
 
-    with st.container(border=True):
-        html('<div class="sec-title">📈 Daily Backtest Accuracy (7-day rolling)</div>'
-             '<div class="sec-sub">Share of cities whose T+1 class was predicted exactly, by valid date</div>')
-        da = art.daily_acc
-        fig = go.Figure()
-        for name, color in [(C["model"], ACCENT), ("Persistence baseline (tomorrow = today)", "#94a3b8")]:
-            s = da[da["model"] == name].set_index("date")["accuracy"].rolling(7, 1).mean()
-            short = "Persistence" if name.startswith("Persistence") else name.split(" (")[0]
-            fig.add_scatter(x=s.index, y=s.values, mode="lines", name=short,
-                            line=dict(color=color, width=2, dash="dot" if short == "Persistence" else None),
-                            hovertemplate=short + " · %{x|%d %b}: %{y:.1%}<extra></extra>")
-        fig.update_yaxes(tickformat=".0%")
-        fig.update_layout(hovermode="x unified")
-        st.plotly_chart(plotly_base(fig, 300), use_container_width=True, config=PLOTLY_CFG)
+    # ---------- TAB: curves & alerts
+    def alert_curve(bb):
+        hi, ph = np.asarray(bb["y"]) >= 4, bb["proba"][:, 3:].sum(1)
+        ts = np.round(np.arange(0.10, 0.71, 0.05), 2)
+        return pd.DataFrame(dict(threshold=ts, recall=[(ph >= t)[hi].mean() for t in ts],
+                                 precision=[hi[ph >= t].mean() if (ph >= t).any() else np.nan for t in ts]))
 
-    with st.expander("Notebook replication — same-time AQI nowcast (Data_Modelling.ipynb recipe)"):
-        st.caption("Pollutants dropped · cyclical hour/month · label-encoded categoricals · stratified 80/20 "
-                   "random split (random_state=42). This classifies the *current* AQI class from weather; the "
-                   "dashboard's production task above is the harder *next-day* forecast with a chronological split.")
-        nb = art.nowcast_board
-        st.dataframe(nb.style.format({c: "{:.4f}" for c in nb.columns if c != "Model"}),
-                     use_container_width=True, hide_index=True)
-    with st.expander("Persistence-prior weight selection (validation window)"):
-        st.dataframe(pd.DataFrame({"alpha": list(art.meta["alpha_scores"].keys()),
-                                   "Validation weighted F1": list(art.meta["alpha_scores"].values())})
-                     .style.format({"Validation weighted F1": "{:.4f}"}), hide_index=True)
+    with t_cur:
+        a, b = st.columns(2, gap="medium")
+        with a:
+            with st.container(border=True):
+                html(f'<div class="sec-title">Per-Class Curves</div>'
+                     f'<div class="sec-sub">{sel} · one-vs-rest per AQI class · dotted = chance level</div>')
+                curve = st.segmented_control("Curve", ["ROC", "Precision–Recall"], default="ROC", key="diag_curve",
+                                             label_visibility="collapsed") or "ROC"
+                fig = go.Figure()
+                yv = np.asarray(B["y"])
+                for i, c in enumerate(P.CLASSES):
+                    yt, s_ = (yv == c).astype(int), B["proba"][:, i]
+                    if curve == "ROC":
+                        xs, ys, _ = roc_curve(yt, s_)
+                    else:
+                        ys, xs, _ = precision_recall_curve(yt, s_)
+                    step = max(1, len(xs) // 300)
+                    fig.add_scatter(x=xs[::step], y=ys[::step], mode="lines", name=labels[i],
+                                    line=dict(color=META[c]["color"], width=2),
+                                    hovertemplate=labels[i] + ": (%{x:.2f}, %{y:.2f})<extra></extra>")
+                    if curve != "ROC":
+                        fig.add_hline(y=yt.mean(), line=dict(color=META[c]["color"], dash="dot", width=1))
+                if curve == "ROC":
+                    fig.add_scatter(x=[0, 1], y=[0, 1], mode="lines", showlegend=False,
+                                    line=dict(color=MUTED, dash="dot", width=1), hoverinfo="skip")
+                    fig.update_xaxes(title="False positive rate", range=[0, 1])
+                    fig.update_yaxes(title="True positive rate", range=[0, 1.02])
+                else:
+                    fig.update_xaxes(title="Recall", range=[0, 1])
+                    fig.update_yaxes(title="Precision", range=[0, 1.02])
+                st.plotly_chart(plotly_base(fig, 420), use_container_width=True, config=PLOTLY_CFG)
+        with b:
+            with st.container(border=True):
+                html('<div class="sec-title">Health-Alert Trade-off</div>'
+                     '<div class="sec-sub">alert when P(class ≥ Poor) ≥ trigger · solid = recall, dotted = precision · '
+                     'vertical line = sidebar trigger</div>')
+                fig = go.Figure()
+                for n, bb, colr in [(sel, B, SEL_COL)] + ([(cmp_, BC, CMP_COL)] if cmp_ else []):
+                    ac = alert_curve(bb)
+                    fig.add_scatter(x=ac["threshold"], y=ac["recall"], mode="lines+markers", name=f"{n} · recall",
+                                    line=dict(color=colr, width=2), marker=dict(size=8, line=dict(color=CARD, width=2)),
+                                    hovertemplate="trigger %{x:.2f}: recall %{y:.1%}<extra>" + n + "</extra>")
+                    fig.add_scatter(x=ac["threshold"], y=ac["precision"], mode="lines+markers", name=f"{n} · precision",
+                                    line=dict(color=colr, width=2, dash="dot"),
+                                    marker=dict(size=8, symbol="diamond", line=dict(color=CARD, width=2)),
+                                    hovertemplate="trigger %{x:.2f}: precision %{y:.1%}<extra>" + n + "</extra>")
+                fig.add_vline(x=alert, line=dict(color=TEXT, width=1))
+                fig.update_yaxes(tickformat=".0%")
+                fig.update_xaxes(title="Trigger: P(≥ Poor)")
+                fig = plotly_base(fig, 420)
+                fig.update_layout(legend=dict(orientation="h", y=-0.22, yanchor="top", x=0), margin=dict(b=10))
+                st.plotly_chart(fig, use_container_width=True, config=PLOTLY_CFG)
+                ac = alert_curve(B)
+                at_ = ac.iloc[(ac["threshold"] - alert).abs().argsort().iloc[0]]
+                html(f'<div class="sec-sub" style="margin:0">At trigger {alert:.2f}, {sel} catches '
+                     f'<b style="color:{TEXT}">{at_["recall"]:.0%}</b> of Poor+ days and '
+                     f'<b style="color:{TEXT}">{at_["precision"]:.0%}</b> of its alerts are right.</div>')
+
+    # ---------- TAB: production nowcast vs naive baseline
+    with t_prod:
+        board = art.board.set_index("Model")
+        prod_, base_ = board.iloc[0], board.iloc[1]
+        c = st.columns(3)
+        for col, lbl, v, bv, f_ in [(c[0], "ACCURACY", prod_["Accuracy"], base_["Accuracy"], "{:.1%}"),
+                                    (c[1], "WEIGHTED F1", prod_["Weighted F1"], base_["Weighted F1"], "{:.3f}"),
+                                    (c[2], "WITHIN ±1 CLASS", prod_["Within ±1 class"], base_["Within ±1 class"], "{:.1%}")]:
+            with col:
+                html(f'''<div class="card" style="padding:.85rem 1rem"><div class="dlbl">{lbl}</div>
+                <div class="big" style="font-size:1.7rem">{f_.format(v)}</div>
+                <div class="sub" style="color:{MUTED};font-size:.8rem">previous reading {f_.format(bv)} ·
+                {delta_html((v - bv) * 100, " pts", good_down=False, fmt="{:+.1f}")}</div></div>''')
+        st.write("")
+        with st.container(border=True):
+            html(f'<div class="sec-title">Daily Accuracy, 7-day Rolling</div>'
+                 f'<div class="sec-sub">{P.PROD_MODEL} nowcast (out-of-fold) vs simply repeating the city\'s previous reading</div>')
+            fig = go.Figure()
+            for name, colr in [("Nowcast", SEL_COL), ("Previous reading", REST_COL)]:
+                s_ = art.daily_acc[art.daily_acc["model"] == name].set_index("date")["accuracy"].rolling(7, 1).mean()
+                fig.add_scatter(x=s_.index, y=s_.values, mode="lines", name=name, line=dict(color=colr, width=2),
+                                hovertemplate=name + " · %{x|%d %b}: %{y:.1%}<extra></extra>")
+                fig.add_annotation(x=s_.index[-1], y=s_.values[-1], text=f" {name}", showarrow=False,
+                                   xanchor="left", font=dict(color=TEXT, size=11))
+            fig.update_yaxes(tickformat=".0%")
+            fig = plotly_base(fig, 300)
+            fig.update_layout(hovermode="x unified", showlegend=False, margin=dict(l=10, r=120, t=10, b=10))
+            st.plotly_chart(fig, use_container_width=True, config=PLOTLY_CFG)
+            st.dataframe(art.board.style.format({c: "{:.3f}" for c in art.board.columns if c != "Model"}),
+                         use_container_width=True, hide_index=True)
 
 # ============================================================================ PAGE: SPATIAL
 else:
+    topbar("ST.TELEMETRY")
     region_cities = list(pool.index)
-    allres = P.run_inference(art, C["model"], region_cities, C["as_of"])
-    view = st.segmented_control("Layer", ["T+1 forecast", "Observed today"], default="T+1 forecast") \
-        or "T+1 forecast"
+    day = FR[(FR["date"] == as_of) & (FR["city_name"].isin(region_cities))]
+    view = st.segmented_control("Layer", ["Nowcast", "Reported"], default="Nowcast") or "Nowcast"
     with st.container(border=True):
         html(f'''<div class="sec-title">🗺 Spatial Telemetry · {region}</div>
-        <div class="sec-sub">{len(allres)} stations · {"forecast valid " + f"{target_day:%d %b %Y}" if view == "T+1 forecast" else f"observed {C['as_of']:%d %b %Y}"} · hover a station for details</div>''')
-        build_map(allres, "Dark Canvas", "pred" if view == "T+1 forecast" else "aqi_today",
-                  overlay=False, labels=len(allres) <= 15, height=560)
+        <div class="sec-sub">{len(day)} cities · {view.lower()} class on {as_of:%d %b %Y} · hover a city for details</div>''')
+        if day.empty:
+            st.info("No data for this region on this date.")
+        else:
+            nc_city_map(day, alert, labels=len(day) <= 15, cls_col="pred" if view == "Nowcast" else "observed",
+                        height=560, basemap=basemap_picker("tel_basemap"))
         html(legend_html())
 
+    win_start = as_of - pd.Timedelta(days=lookback - 1)
     a, b = st.columns([1.2, 1], gap="medium")
     with a:
         with st.container(border=True):
             html(f'''<div class="sec-title">📊 Regional AQI Class Mix</div>
-            <div class="sec-sub">Share of {region} stations in each class, past {C["lookback"]} days</div>''')
-            rh = FR[(FR["city_name"].isin(region_cities)) & (FR["date"].between(win_start, C["as_of"]))]
-            mix = (rh.groupby(["date", "target_aqi_class"]).size().unstack(fill_value=0)
+            <div class="sec-sub">Share of {region} cities in each reported class, past {lookback} days</div>''')
+            rh = FR[(FR["city_name"].isin(region_cities)) & (FR["date"].between(win_start, as_of))]
+            mix = (rh.groupby(["date", "observed"]).size().unstack(fill_value=0)
                    .reindex(columns=P.CLASSES, fill_value=0))
             mix = mix.div(mix.sum(1), axis=0)
             fig = go.Figure()
@@ -931,14 +881,14 @@ else:
             st.plotly_chart(plotly_base(fig, 340), use_container_width=True, config=PLOTLY_CFG)
     with b:
         with st.container(border=True):
-            html('<div class="sec-title">🌬 Station Telemetry (today)</div>'
-                 '<div class="sec-sub">Pollutants (µg/m³) and meteorology for selected stations</div>')
-            tel = res.copy()
+            html('<div class="sec-title">🌬 City Telemetry</div>'
+                 f'<div class="sec-sub">Pollutants (µg/m³) and meteorology for selected cities on {as_of:%d %b}</div>')
+            tel = FR[(FR["date"] == as_of) & (FR["city_name"].isin(cities))].copy()
             tel["Stagnation"] = [P.stagnation(r)[2] for _, r in tel.iterrows()]
-            tel = tel[["city_name", "aqi_today", "pm2_5", "pm10", "o3", "no2", "so2", "co",
+            tel = tel[["city_name", "observed", "pred", "pm2_5", "pm10", "o3", "no2", "so2", "co",
                        "wind_speed", "humidity", "Stagnation"]].rename(columns={
-                "city_name": "City", "aqi_today": "AQI", "pm2_5": "PM2.5", "pm10": "PM10", "o3": "O₃",
-                "no2": "NO₂", "so2": "SO₂", "co": "CO", "wind_speed": "Wind m/s", "humidity": "RH %"})
+                "city_name": "City", "observed": "AQI", "pred": "Nowcast", "pm2_5": "PM2.5", "pm10": "PM10",
+                "o3": "O₃", "no2": "NO₂", "so2": "SO₂", "co": "CO", "wind_speed": "Wind m/s", "humidity": "RH %"})
             st.dataframe(tel.style.format(precision=1).background_gradient(
                 subset=["Stagnation"], cmap="Blues", vmin=0, vmax=1),
                 use_container_width=True, hide_index=True)
