@@ -40,7 +40,7 @@ DATA_PATH = os.environ.get(
     _REPO_DATA if os.path.exists(_REPO_DATA) else os.path.join(HERE, "..", _DATA_FILE),
 )
 CACHE_DIR = os.path.join(HERE, ".cache")
-ARTIFACT_VERSION = "v6.0.0"
+ARTIFACT_VERSION = "v6.0.1"
 PROD_MODEL = "Tuned Random Forest"        # nowcast model: best accuracy and PR AUC on the unseen days
 CUTOFF = pd.Timestamp("2026-09-15")       # train on days before, test on days from this date
 VAL_SHARE = 0.15                          # latest share of the training days used for early stopping
@@ -224,7 +224,7 @@ def notebook_models_v2(num_cols, cat_cols):
          DecisionTreeClassifier(max_depth=10, min_samples_split=20, min_samples_leaf=10, random_state=42),
          "max_depth=10 · min_samples_split=20 · min_samples_leaf=10"),
         ("Pruned Decision Tree", "Decision Tree", "tree",
-         DecisionTreeClassifier(ccp_alpha=0.000258, random_state=42),
+         DecisionTreeClassifier(ccp_alpha=0.0002581597059562721, random_state=42),  # unrounded search value
          "cost-complexity pruning · ccp_alpha≈0.000258 (5-fold CV)"),
         ("Random Forest", "Random Forest", "tree", RandomForestClassifier(random_state=42, n_jobs=-1),
          "default · 100 trees"),

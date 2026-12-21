@@ -31,7 +31,7 @@ launch retrains (about two minutes: the 14 notebook models on the chronological 
 * **Model:** the notebook model with the best accuracy, weighted F1 and PR AUC on the unseen days, **Tuned Random Forest** (`PROD_MODEL` in `pipeline.py`).
 * **Result (unseen days):** 67.3% accuracy, 0.670 weighted F1, PR AUC 0.703 and 97.4% within ±1 class. Simply repeating yesterday's AQI class scores 68.1% accuracy but has no probabilities (PR AUC 0.507), so the model is used for risk ranking and alerts rather than to beat persistence on the exact class.
 * **Health alert:** a precautionary alert fires when P(class ≥ Poor) ≥ 0.30. On the unseen days it catches 88.3% of Poor-or-worse city-days with 79.7% precision.
-* **All 14 notebook models** (chronological split, test accuracy): Tuned Random Forest 67.3%, Pruned Random Forest 66.9%, Pruned LightGBM 65.8%, Pruned XGBoost 65.6%, Random Forest 65.5%, Pruned Decision Tree 63.8%, Tuned XGBoost 63.7%, XGBoost 63.6%, Tuned LightGBM 63.0%, LightGBM 63.0%, Tuned Decision Tree 62.6%, Logistic Regression 61.7% (tuned identical), Decision Tree 51.4%. The constrained models generalise best to new days; the most flexible ones (tuned on a random split) lose the most.
+* **All 14 notebook models** (chronological split, test accuracy): Tuned Random Forest 67.3%, Pruned Random Forest 66.9%, Pruned LightGBM 65.8%, Pruned XGBoost 65.6%, Random Forest 65.5%, Pruned Decision Tree 63.9%, Tuned XGBoost 63.7%, XGBoost 63.6%, Tuned LightGBM 63.0%, LightGBM 63.0%, Tuned Decision Tree 62.6%, Logistic Regression 61.7% (tuned identical), Decision Tree 51.4%. The constrained models generalise best to new days; the most flexible ones (tuned on a random split) lose the most.
 
 ## Limitations
 
