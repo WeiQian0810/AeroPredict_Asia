@@ -40,7 +40,7 @@ DATA_PATH = os.environ.get(
     _REPO_DATA if os.path.exists(_REPO_DATA) else os.path.join(HERE, "..", _DATA_FILE),
 )
 CACHE_DIR = os.path.join(HERE, ".cache")
-ARTIFACT_VERSION = "v6.0.1"
+ARTIFACT_VERSION = "v6.1.0"   # tuned XGBoost / LightGBM from the 15-candidate searches
 PROD_MODEL = "Tuned Random Forest"        # nowcast model: best accuracy and PR AUC on the unseen days
 CUTOFF = pd.Timestamp("2026-09-15")       # train on days before, test on days from this date
 VAL_SHARE = 0.15                          # latest share of the training days used for early stopping
@@ -241,9 +241,9 @@ def notebook_models_v2(num_cols, cat_cols):
          "GridSearch best: C=1 · class_weight=None (same as baseline)"),
         ("XGBoost", "XGBoost", "xgb", _xgb(), "default · hist"),
         ("Tuned XGBoost", "XGBoost", "xgb",
-         _xgb(subsample=0.7, reg_lambda=1, n_estimators=200, min_child_weight=1, max_depth=10,
-              learning_rate=0.2, colsample_bytree=0.6),
-         "200 trees · depth 10 · lr 0.2 · subsample 0.7 · colsample 0.6"),
+         _xgb(subsample=0.7, reg_lambda=10, n_estimators=500, min_child_weight=1, max_depth=10,
+              learning_rate=0.1, colsample_bytree=1.0),
+         "500 trees · depth 10 · lr 0.1 · λ=10 · subsample 0.7"),
         ("Pruned XGBoost", "XGBoost", "xgb",
          _xgb(n_estimators=2000, learning_rate=0.05, max_depth=5, min_child_weight=10, gamma=1,
               subsample=0.8, colsample_bytree=0.7, reg_lambda=10, early_stopping_rounds=50),
@@ -252,9 +252,9 @@ def notebook_models_v2(num_cols, cat_cols):
          LGBMClassifier(objective="multiclass", random_state=42, n_jobs=-1, verbose=-1), "default"),
         ("Tuned LightGBM", "LightGBM", "lgbm",
          LGBMClassifier(objective="multiclass", subsample_freq=1, random_state=42, n_jobs=8, verbose=-1,
-                        subsample=0.7, reg_lambda=0, num_leaves=255, n_estimators=300, min_child_samples=5,
-                        max_depth=12, learning_rate=0.2, colsample_bytree=0.6),
-         "300 trees · 255 leaves · depth 12 · lr 0.2 · subsample 0.7"),
+                        subsample=0.7, reg_lambda=10, num_leaves=127, n_estimators=500, min_child_samples=5,
+                        max_depth=8, learning_rate=0.05, colsample_bytree=0.6),
+         "500 trees · 127 leaves · depth 8 · lr 0.05 · λ=10 · subsample 0.7"),
         ("Pruned LightGBM", "LightGBM", "lgbm",
          LGBMClassifier(objective="multiclass", n_estimators=3000, learning_rate=0.05, num_leaves=15,
                         min_child_samples=100, subsample=0.8, subsample_freq=1, colsample_bytree=0.7,
