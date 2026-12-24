@@ -268,7 +268,7 @@ def render_nowcast(region, cities, date, alert):
     <h1>📡 Same-Day AQI Nowcast for Dataset Cities</h1>
     <span class="chip ok">● UNSEEN DAYS · TRAINED BEFORE {CUTOFF:%d %b}</span>&nbsp; <span class="chip">AS OF {date:%d %b %Y}</span>
     <div class="meta">Estimates each city's <b>current</b> AQI class from its <b>weather, location, time and
-    yesterday's readings</b> (today's pollutant readings excluded) with the <b>Data_Modelling.ipynb {P.PROD_MODEL}</b>,
+    yesterday's readings</b> (today's pollutant readings excluded) with the <b>AQI_Nowcasting_Final.ipynb {P.PROD_MODEL}</b>,
     trained only on days before {CUTOFF:%d %b %Y}
     · Region: <b>{region}</b>
     &nbsp;•&nbsp; <span class="g">{len(reg)} cities reporting on this date</span></div></div>''')
@@ -384,7 +384,7 @@ def render_nowcast(region, cities, date, alert):
 
     with st.expander("Method & limitations"):
         st.markdown(f"""
-* **Model:** the **{P.PROD_MODEL}** from `Data_Modelling.ipynb` (best accuracy, weighted F1 and PR AUC of its 14
+* **Model:** the **{P.PROD_MODEL}** from `AQI_Nowcasting_Final.ipynb` (best accuracy, weighted F1 and PR AUC of its 14
   models on unseen days) with the
   same features: weather, location, time (cyclical hour and month), label-encoded categoricals and the city's
   **previous-day readings** (yesterday's AQI class, PM2.5, PM10, CO, NO₂, O₃, SO₂). Today's pollutant readings are
@@ -514,7 +514,7 @@ elif page == "Model Diagnostics":
     <span class="chip info">{len(art.nb["models"])} NOTEBOOK MODELS</span>&nbsp;
     <span class="chip">TEST FROM {CUTOFF:%d %b} · {art.nb["n_test"]:,} ROWS</span>&nbsp;
     <span class="chip">{art.nb["n_features"]} FEATURES</span>
-    <div class="meta">Every model from <b>Data_Modelling.ipynb</b> trained on the city-days before
+    <div class="meta">Every model from <b>AQI_Nowcasting_Final.ipynb</b> trained on the city-days before
     <b>{CUTOFF:%d %b %Y}</b> and scored on the later days it has never seen (chronological split). The production
     nowcast is <b>{P.PROD_MODEL}</b> (★). Pick a model, optionally a second to compare, and every panel below
     follows.</div></div>''')

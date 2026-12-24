@@ -2,14 +2,14 @@
 AeroPredict Asia - data + modelling pipeline (same-day AQI nowcast).
 
 Estimates each dataset city's CURRENT AQI class (1-5) from its weather, location, time and
-the city's previous-day readings (lag features), following Data_Modelling.ipynb: same-day
+the city's previous-day readings (lag features), following AQI_Nowcasting_Final.ipynb: same-day
 pollutant readings dropped, cyclical hour/month, VIF-redundant columns dropped,
 label-encoded categoricals.
 
 * Chronological evaluation: every model is trained on city-days before CUTOFF (15 Sep 2026)
   and tested on the city-days from CUTOFF onwards, which the models have never seen. This is
   how the nowcast would be used: built on past data, then applied to new days.
-* Notebook models: the notebook's 14 models, with the settings chosen in Data_Modelling.ipynb,
+* Notebook models: the notebook's 14 models, with the settings chosen in AQI_Nowcasting_Final.ipynb,
   refit on the chronological training period.
 * Production nowcast: PROD_MODEL (Tuned Random Forest), the most accurate model on the unseen days.
 """
@@ -40,7 +40,7 @@ DATA_PATH = os.environ.get(
     _REPO_DATA if os.path.exists(_REPO_DATA) else os.path.join(HERE, "..", _DATA_FILE),
 )
 CACHE_DIR = os.path.join(HERE, ".cache")
-ARTIFACT_VERSION = "v6.1.0"   # tuned XGBoost / LightGBM from the 15-candidate searches
+ARTIFACT_VERSION = "v6.2.0"   # tuned XGBoost / LightGBM = AQI_Nowcasting_Final.ipynb's 15-candidate search results
 PROD_MODEL = "Tuned Random Forest"        # nowcast model: best accuracy and PR AUC on the unseen days
 CUTOFF = pd.Timestamp("2026-09-15")       # train on days before, test on days from this date
 VAL_SHARE = 0.15                          # latest share of the training days used for early stopping
@@ -162,7 +162,7 @@ NB_REDUNDANT = ["temp_min", "temp_max", "feels_like", "pressure_temp_interaction
 
 
 def notebook_matrix_v2(path: str = DATA_PATH):
-    """Data_Modelling.ipynb feature recipe, step for step: one-day lag features (only when the
+    """AQI_Nowcasting_Final.ipynb feature recipe, step for step: one-day lag features (only when the
     previous reading is exactly one day earlier, else -1 plus a lag_missing flag), pollutant /
     leakage columns dropped, cyclical hour & month, constant and VIF-redundant columns dropped.
     Returns (X label-encoded for tree models, X with raw categoricals for Logistic Regression, y,
@@ -206,7 +206,7 @@ def _xgb(**kw):
 
 
 def notebook_models_v2(num_cols, cat_cols):
-    """The 14 models of Data_Modelling.ipynb's final comparison (tuned = the notebook's best
+    """The 14 models of AQI_Nowcasting_Final.ipynb's final comparison (tuned = the notebook's best
     search parameters; pruned = its regularised / early-stopped versions).
     Each entry: (name, family, kind, estimator, settings text). kind: 'tree' | 'lr' | 'xgb' | 'lgbm'."""
     from lightgbm import LGBMClassifier
@@ -241,9 +241,10 @@ def notebook_models_v2(num_cols, cat_cols):
          "GridSearch best: C=1 · class_weight=None (same as baseline)"),
         ("XGBoost", "XGBoost", "xgb", _xgb(), "default · hist"),
         ("Tuned XGBoost", "XGBoost", "xgb",
-         _xgb(subsample=0.7, reg_lambda=10, n_estimators=500, min_child_weight=1, max_depth=10,
-              learning_rate=0.1, colsample_bytree=1.0),
-         "500 trees · depth 10 · lr 0.1 · λ=10 · subsample 0.7"),
+         XGBClassifier(objective="multi:softprob", eval_metric="mlogloss", tree_method="hist",
+                       random_state=42, n_jobs=1, n_estimators=200, max_depth=7, learning_rate=0.05,
+                       min_child_weight=3, subsample=1.0, colsample_bytree=0.8, reg_lambda=1),
+         "RandomizedSearch best: 200 trees · depth 7 · lr 0.05 · min_child_weight 3 · colsample 0.8 · λ=1"),
         ("Pruned XGBoost", "XGBoost", "xgb",
          _xgb(n_estimators=2000, learning_rate=0.05, max_depth=5, min_child_weight=10, gamma=1,
               subsample=0.8, colsample_bytree=0.7, reg_lambda=10, early_stopping_rounds=50),
@@ -251,10 +252,10 @@ def notebook_models_v2(num_cols, cat_cols):
         ("LightGBM", "LightGBM", "lgbm",
          LGBMClassifier(objective="multiclass", random_state=42, n_jobs=-1, verbose=-1), "default"),
         ("Tuned LightGBM", "LightGBM", "lgbm",
-         LGBMClassifier(objective="multiclass", subsample_freq=1, random_state=42, n_jobs=8, verbose=-1,
-                        subsample=0.7, reg_lambda=10, num_leaves=127, n_estimators=500, min_child_samples=5,
-                        max_depth=8, learning_rate=0.05, colsample_bytree=0.6),
-         "500 trees · 127 leaves · depth 8 · lr 0.05 · λ=10 · subsample 0.7"),
+         LGBMClassifier(objective="multiclass", subsample_freq=1, random_state=42, n_jobs=1, verbose=-1,
+                        n_estimators=200, num_leaves=31, max_depth=8, learning_rate=0.1, min_child_samples=10,
+                        subsample=1.0, colsample_bytree=1.0, reg_lambda=1),
+         "RandomizedSearch best: 200 trees · 31 leaves · depth 8 · lr 0.1 · min_child_samples 10 · λ=1"),
         ("Pruned LightGBM", "LightGBM", "lgbm",
          LGBMClassifier(objective="multiclass", n_estimators=3000, learning_rate=0.05, num_leaves=15,
                         min_child_samples=100, subsample=0.8, subsample_freq=1, colsample_bytree=0.7,
